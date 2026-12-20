@@ -1,0 +1,128 @@
+"""Receiver task: the one WebSocket subscriber (I9) turning envelopes into jobs.
+
+Per envelope: record its arrival, ``route()`` it, enqueue its jobs in one short
+transaction (I2), and only after the commit delete dropped attachments, run
+``groups.sync()`` if asked and wake the uploader. Never crashes on a bad frame.
+"""
+
+import asyncio
+import contextlib
+import json
+import logging
+from collections.abc import Awaitable, Callable
+
+from httpx2.websockets import AsyncWebSocketSession, WebSocketInvalidTypeReceived
+
+from sma.route import route
+from sma.signal_client import SignalClient
+from sma.store import Store
+
+log = logging.getLogger(__name__)
+
+BACKOFF_INITIAL_S = 1.0
+BACKOFF_MAX_S = 60.0
+
+GroupsSync = Callable[[], Awaitable[None]]
+"""``groups.sync()``: fetch ``GET /v1/groups`` and upsert."""
+
+
+class Receiver:
+    def __init__(
+        self,
+        signal: SignalClient,
+        store: Store,
+        aci: str,
+        *,
+        sync_groups: GroupsSync,
+        wake_uploader: Callable[[], None],
+        backoff_initial_s: float = BACKOFF_INITIAL_S,
+        backoff_max_s: float = BACKOFF_MAX_S,
+    ) -> None:
+        self._signal = signal
+        self._store = store
+        self._aci = aci
+        self._sync_groups = sync_groups
+        self._wake_uploader = wake_uploader
+        self._backoff_initial_s = backoff_initial_s
+        self._backoff_max_s = backoff_max_s
+        self._stopping = asyncio.Event()
+
+    def stop(self) -> None:
+        """SIGTERM: stop receiving; the envelope in hand is finished, then ``run`` returns."""
+        self._stopping.set()
+
+    async def run(self) -> None:
+        """Receive until ``stop()``, reconnecting with capped exponential backoff."""
+        delay = self._backoff_initial_s
+        while not self._stopping.is_set():
+            try:
+                async with self._signal.receive(self._aci) as ws:
+                    log.info("receive: connected")
+                    while (text := await self._next_text(ws)) is not None:
+                        delay = self._backoff_initial_s
+                        await self.handle_frame(text)
+            except Exception as e:
+                if not self._stopping.is_set():
+                    log.warning("receive: connection lost (%r), retrying in %.0f s", e, delay)
+            if self._stopping.is_set():
+                break
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._stopping.wait(), delay)
+            delay = min(delay * 2, self._backoff_max_s)
+        log.info("receive: stopped")
+
+    async def _next_text(self, ws: AsyncWebSocketSession) -> str | None:
+        """The next text frame, or None once stopping. Binary frames are skipped."""
+        while True:
+            recv = asyncio.ensure_future(ws.receive_text())
+            stop = asyncio.ensure_future(self._stopping.wait())
+            try:
+                await asyncio.wait({recv, stop}, return_when=asyncio.FIRST_COMPLETED)
+            finally:  # also on cancellation of run()
+                stop.cancel()
+                received = recv.done()
+                if not received:
+                    recv.cancel()
+            if not received:  # stopping, nothing received: stop receiving
+                await asyncio.gather(recv, return_exceptions=True)
+                return None
+            try:
+                return recv.result()  # a frame already taken is always handled
+            except WebSocketInvalidTypeReceived:
+                log.warning("receive: ignoring non-text frame")
+
+    async def handle_frame(self, text: str) -> None:
+        """Process one WS frame. Logs and returns on anything unexpected."""
+        try:
+            frame = json.loads(text)
+        except ValueError:
+            log.warning("receive: ignoring non-JSON frame (%d chars)", len(text))
+            return
+        envelope = frame.get("envelope") if isinstance(frame, dict) else None
+        if not isinstance(envelope, dict):
+            log.warning("receive: ignoring frame without envelope")
+            return
+
+        self._store.record_envelope()
+        try:
+            decision = route(envelope, self._store.group_by_internal_id)
+        except Exception:
+            log.exception("receive: route() failed, envelope ignored")
+            return
+        # No await between route() and the commit: the album is resolved "now".
+        if decision.jobs and self._store.enqueue(decision.jobs):
+            self._wake_uploader()
+
+        for attachment_id in decision.drop:
+            if self._store.has_job(attachment_id):  # replayed envelope; the job owns it
+                continue
+            try:
+                await self._signal.delete_attachment(attachment_id)
+            except Exception as e:
+                log.warning("receive: deleting attachment %s failed: %r", attachment_id, e)
+
+        if decision.sync:
+            try:
+                await self._sync_groups()
+            except Exception:
+                log.exception("receive: groups.sync() failed")

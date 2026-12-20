@@ -482,6 +482,9 @@ class Store:
         """All attachment ids any job references (for orphan detection)."""
         return {r["attachment_id"] for r in self._all("SELECT attachment_id FROM jobs")}
 
+    def has_job(self, attachment_id: str) -> bool:
+        return self._one("SELECT 1 FROM jobs WHERE attachment_id = ?", (attachment_id,)) is not None
+
     def next_pending_job(self, *, now: int | None = None) -> Job | None:
         """The oldest pending job whose backoff has elapsed."""
         t = now_ms() if now is None else now
