@@ -1,4 +1,4 @@
-"""A tiny in-process fake of the 5 Immich v4 calls SMA uses (shapes as in the lab v4)."""
+"""A tiny in-process fake of the 6 Immich v4 calls SMA uses (shapes as in the lab v4)."""
 
 import hashlib
 import uuid
@@ -28,6 +28,7 @@ class FakeAsset:
     created_at: str
     modified_at: str
     trashed: bool = False
+    description: str = ""
 
 
 @dataclass
@@ -45,6 +46,7 @@ class FakeImmich:
     requests: list[tuple[str, str, dict[str, str]]] = field(default_factory=list)  # + headers
     uploads: list[dict[str, Any]] = field(default_factory=list)  # multipart fields seen
     fail_status: dict[tuple[str, str], int] = field(default_factory=dict)  # (method, path)
+    fail_description: int | None = None  # status for every PATCH /api/assets/{id}
     url: str = ""
 
     def add_album(self, name: str, role: str = "owner", album_id: str | None = None) -> str:
@@ -113,6 +115,15 @@ class FakeImmich:
             return JSONResponse({"results": results})
         if (method, path) == ("POST", "/api/assets"):
             return await self._upload(request)
+        if method == "PATCH" and path.startswith("/api/assets/"):
+            if self.fail_description is not None:
+                return JSONResponse({"message": "nope"}, status_code=self.fail_description)
+            asset_id = path.removeprefix("/api/assets/")
+            found = next((a for a in self.assets.values() if a.id == asset_id), None)
+            if found is None:
+                return JSONResponse({"message": "Not found"}, status_code=400)
+            found.description = (await request.json())["description"]
+            return JSONResponse({"id": found.id, "exifInfo": {"description": found.description}})
         if method == "PUT" and path.startswith("/api/albums/") and path.endswith("/assets"):
             album = self.albums.get(path.split("/")[3])
             if album is None:
@@ -154,7 +165,7 @@ class FakeImmich:
         return JSONResponse({"id": a.id, "status": "created"}, status_code=201)
 
     def app(self) -> Starlette:
-        methods = ["GET", "POST", "PUT", "DELETE"]
+        methods = ["GET", "POST", "PUT", "PATCH", "DELETE"]
         return Starlette(routes=[Route("/{path:path}", self._handle, methods=methods)])
 
 

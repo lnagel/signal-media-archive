@@ -47,6 +47,18 @@ def _eligible(att: Mapping[str, Any], view_once: bool) -> bool:
     )
 
 
+def description(envelope: Mapping[str, Any], msg: Mapping[str, Any], sender: str) -> str:
+    """The Immich asset description: the message text (if any), then the sender's name.
+
+    The name is ``sourceName``, or the sender's ACI when that is missing.
+    """
+    text = msg.get("message")
+    text = text.strip() if isinstance(text, str) else ""
+    name = envelope.get("sourceName")
+    name = name.strip() if isinstance(name, str) else ""
+    return f"{text}\n{name or sender}" if text else name or sender
+
+
 def route(envelope: Any, lookup: GroupLookup) -> Route:
     """Decide what one envelope (the ``envelope`` object of a WS frame) means.
 
@@ -57,7 +69,7 @@ def route(envelope: Any, lookup: GroupLookup) -> Route:
     - Direct messages, unknown groups and non-``active`` groups drop all
       attachments; an unknown group also asks for a sync.
     - In an ``active`` group, allowlisted attachments become jobs (album
-      resolved now); the rest are dropped.
+      resolved now, with the asset ``description``); the rest are dropped.
     """
     if not isinstance(envelope, Mapping):
         return IGNORE
@@ -88,12 +100,13 @@ def route(envelope: Any, lookup: GroupLookup) -> Route:
         return Route(drop=all_ids, sync=update)
 
     view_once = msg.get("viewOnce") is True
+    desc = description(envelope, msg, sender)
     jobs: list[NewJob] = []
     drop: list[str] = []
     for a in attachments:
         if _eligible(a, view_once):
             jobs.append(
-                NewJob(str(a["id"]), group.id, group.album_id, sender, ts, a["contentType"])
+                NewJob(str(a["id"]), group.id, group.album_id, sender, ts, a["contentType"], desc)
             )
         else:
             drop.append(str(a["id"]))

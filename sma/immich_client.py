@@ -1,4 +1,5 @@
-"""Async client for Immich v4: exactly the 5 calls in the spec's "Immich side".
+"""Async client for Immich v4: exactly the 6 calls SMA uses (spec "Immich side",
+plus the owner-approved asset description).
 
 | Call | Permission |
 |---|---|
@@ -6,6 +7,7 @@
 | ``POST /api/albums`` | ``album.create`` |
 | ``POST /api/assets/bulk-upload-check`` | ``asset.upload`` |
 | ``POST /api/assets`` | ``asset.upload`` |
+| ``PATCH /api/assets/{id}`` | ``asset.update`` |
 | ``PUT /api/albums/{id}/assets`` | ``albumAsset.create`` |
 
 Authenticates with the ``x-api-key`` header only and **never sends cookies**:
@@ -185,6 +187,13 @@ class ImmichClient:
         )
         r.raise_for_status()
         return r.json()["id"]
+
+    async def set_description(self, asset_id: str, description: str) -> None:
+        """``PATCH /api/assets/{id}`` with ``{"description": ...}``. Idempotent."""
+        r = await self._http.patch(
+            f"/assets/{quote(asset_id, safe='')}", json={"description": description}
+        )
+        r.raise_for_status()
 
     async def add_to_album(self, album_id: str, asset_id: str) -> None:
         """``PUT /api/albums/{id}/assets``. Already in the album counts as success.

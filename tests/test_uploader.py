@@ -9,13 +9,14 @@ from sma.immich_client import ImmichClient
 from sma.signal_client import SignalClient
 from sma.store import GroupState, Job, JobState, NewJob, ObservedGroup, Store
 from sma.uploader import ATTACHMENT_GONE, Uploader
-from tests.fake_immich import KEY, FakeImmich, running_immich
+from tests.fake_immich import KEY, FakeAsset, FakeImmich, running_immich
 from tests.fake_signal_api import FakeSignalApi, running_fake
 
 ACI = "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9"
 SENDER = "11111111-2222-3333-4444-555555555555"
 GID = "group.YWJj"
 TS = 1766226755654
+DESC = "Beach day!\nAlice"
 
 
 class Harness:
@@ -29,11 +30,15 @@ class Harness:
         self.immich_client = ImmichClient(immich.url, KEY)
         self.uploader = Uploader(self.signal_client, self.immich_client, store, ACI)
 
-    def enqueue(self, *ids: str, ts: int = TS, data: bytes | None = None) -> list[Job]:
+    def enqueue(
+        self, *ids: str, ts: int = TS, data: bytes | None = None, description: str = DESC
+    ) -> list[Job]:
         assert self.signal.blobs is not None
         for i in ids:
             self.signal.blobs[i] = data if data is not None else b"\xff\xd8 photo " + i.encode()
-        self.store.enqueue(NewJob(i, GID, self.album, SENDER, ts, "image/jpeg") for i in ids)
+        self.store.enqueue(
+            NewJob(i, GID, self.album, SENDER, ts, "image/jpeg", description) for i in ids
+        )
         return [self.job(i) for i in ids]
 
     def job(self, attachment_id: str) -> Job:
@@ -462,3 +467,92 @@ async def test_trashed_with_second_pending_job_keeps_the_file(h: Harness) -> Non
     assert b.state is JobState.TRASHED
     assert h.signal.blobs == {}
     assert h.signal.receipts == []
+
+
+# -- asset description ---------------------------------------------------------------
+
+
+def immich_calls(h: Harness) -> list[tuple[str, str]]:
+    return [(m, p.split("/")[2]) for m, p, _ in h.immich.requests]
+
+
+def asset(h: Harness, asset_id: str | None) -> FakeAsset:
+    (a,) = [a for a in h.immich.assets.values() if a.id == asset_id]
+    return a
+
+
+async def test_uploaded_asset_gets_description_before_album_add(h: Harness) -> None:
+    h.enqueue("p1")
+    j = await h.process("p1")
+    assert j.state is JobState.DONE
+    assert j.uploaded_at is not None
+    assert j.last_error is None
+    assert asset(h, j.asset_id).description == DESC
+    assert immich_calls(h) == [
+        ("POST", "assets"),  # bulk-upload-check
+        ("POST", "assets"),
+        ("PATCH", "assets"),
+        ("PUT", "albums"),
+    ]
+    assert h.immich.requests[2][1] == f"/api/assets/{j.asset_id}"
+
+
+async def test_duplicate_keeps_existing_description(h: Harness) -> None:
+    existing = h.immich.add_asset(b"forwarded bytes")
+    existing.description = "original caption"
+    h.enqueue("p1", data=b"forwarded bytes")
+    j = await h.process("p1")
+    assert j.state is JobState.DONE
+    assert j.asset_id == existing.id
+    assert j.uploaded_at is None
+    assert existing.description == "original caption"
+    assert h.immich.calls("PATCH", f"/api/assets/{existing.id}") == 0
+
+
+async def test_replay_after_crash_between_upload_and_description(h: Harness) -> None:
+    (job,) = h.enqueue("p1")
+    assert h.signal.blobs is not None
+    uploaded = h.immich.add_asset(h.signal.blobs["p1"])  # the upload reached Immich
+    h.store.mark_uploaded(job.id, uploaded.id)  # ... was recorded, then the process died
+    j = await h.process("p1")
+    assert j.state is JobState.DONE
+    assert h.immich.uploads == []  # found as a duplicate, not uploaded again
+    assert uploaded.description == DESC
+    assert h.album_assets() == [uploaded.id]
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404])
+async def test_refused_description_does_not_block_archiving(h: Harness, status: int) -> None:
+    h.immich.fail_description = status
+    h.enqueue("p1")
+    j = await h.process("p1")
+    assert j.state is JobState.DONE
+    assert j.last_error == f"description not set: HTTP {status} from PATCH /api/assets/{j.asset_id}"
+    assert h.album_assets() == [j.asset_id]
+    assert h.signal.blobs == {}
+    assert h.signal.receipts == [(SENDER, TS)]
+
+
+@pytest.mark.parametrize("status", [500, 503, 408, 429])
+async def test_transient_description_error_retries_the_job(h: Harness, status: int) -> None:
+    h.immich.fail_description = status
+    h.enqueue("p1")
+    j = await h.process("p1")
+    assert (j.state, j.attempts) == (JobState.PENDING, 1)
+    assert j.uploaded_at is not None
+    assert h.album_assets() == []
+    assert h.signal.receipts == []
+
+    h.immich.fail_description = None
+    j = await h.process("p1")  # the backed-off retry
+    assert j.state is JobState.DONE
+    assert len(h.immich.uploads) == 1
+    assert asset(h, j.asset_id).description == DESC
+    assert h.signal.receipts == [(SENDER, TS)]
+
+
+async def test_empty_description_is_skipped(h: Harness) -> None:
+    h.enqueue("p1", description="")
+    j = await h.process("p1")
+    assert j.state is JobState.DONE
+    assert ("PATCH", "assets") not in immich_calls(h)

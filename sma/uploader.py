@@ -8,7 +8,13 @@ Per job (spec "Uploader"; every step is idempotent, I3):
    attachment lost): ``failed``, and so no read receipt (I6, I10).
 2. SHA-1, ``bulk-upload-check``: accept -> upload; duplicate -> reuse the
    asset; trashed -> ``trashed``, delete the attachment (I6).
-3. ``POST /api/assets``.
+3. ``POST /api/assets``, then record that this job uploaded the asset.
+   Description: ``PATCH /api/assets/{id}`` with the message text and sender,
+   only for an asset this job uploaded itself (also when a replay after a crash
+   finds it as a duplicate); a re-sent or forwarded photo reusing an existing
+   asset keeps that asset's description. It never blocks archiving: a refusal
+   (any 4xx but 408/429, including 401/403 for a key without ``asset.update``)
+   is a warning kept in ``last_error`` and the job goes on.
 4. ``PUT /api/albums/{album}/assets``; "duplicate" is success; 400 -> ``held``
    (attachment kept, group flagged "album unavailable").
 5. Record the album add, then ``DELETE /v1/attachments/{id}`` (only now, I4),
@@ -149,9 +155,13 @@ class Uploader:
             return
         if check.action is CheckAction.DUPLICATE and check.asset_id is not None:
             asset_id = check.asset_id
+            ours = job.uploaded_at is not None  # a previous run of this job uploaded it
         else:
             filename = upload_filename(job.attachment_id, job.content_type)
             asset_id = await self._immich.upload(data, filename, job.message_ts)
+            self._store.mark_uploaded(job.id, asset_id)  # first: a replay still describes it
+            ours = True
+        warning = await self._describe(job, asset_id) if ours else None
 
         try:
             await self._immich.add_to_album(job.album_id, asset_id)
@@ -162,9 +172,28 @@ class Uploader:
 
         self._store.mark_album_added(job.id, asset_id)  # before the DELETE: see step 1
         await self._release_attachment(job)
-        self._store.mark_done(job.id, asset_id)
+        self._store.mark_done(job.id, asset_id, warning=warning)
         log.info("job %d done: asset %s in album %s", job.id, asset_id, job.album_id)
         await self._receipt(job)
+
+    async def _describe(self, job: Job, asset_id: str) -> str | None:
+        """Set the asset's description. Returns a warning if Immich refused it for good.
+
+        Network trouble, 5xx, 408 and 429 raise (the job backs off); any other
+        HTTP error, 401/403 included, must not stall archiving.
+        """
+        if not job.description:
+            return None
+        try:
+            await self._immich.set_description(asset_id, job.description)
+        except httpx2.HTTPStatusError as e:
+            code = e.response.status_code
+            if code >= 500 or code in (408, 429):
+                raise
+            warning = f"description not set: {describe_error(e)}"
+            log.warning("job %d: %s", job.id, warning)
+            return warning
+        return None
 
     async def _release_attachment(self, job: Job) -> None:
         """Delete the job's attachment unless another unfinished job still needs it."""

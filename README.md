@@ -42,8 +42,13 @@ from `.env.example`. One-time setup:
 
 1. Register the bot account (no phone number) in Signal Android; keep the
    Account ID and Recovery Key in the password manager.
-2. In Immich, create the user `signal-archive` and an API key with only
-   `asset.upload`, `album.read`, `album.create`, `albumAsset.create`.
+2. In Immich, create the user `signal-archive` and an API key with only these
+   5 permissions: `asset.upload`, `asset.update`, `album.read`, `album.create`,
+   `albumAsset.create`. SMA makes 6 Immich calls: `GET /albums`,
+   `POST /albums`, `POST /assets/bulk-upload-check`, `POST /assets`,
+   `PATCH /assets/{id}` (description: the message text, then the sender's
+   name; skipped with a warning if `asset.update` is missing) and
+   `PUT /albums/{id}/assets`.
 3. Attach Traefik to the `sma-edge` network with aliases `immich.<domain>` and
    `sma.<domain>`; it provides the `lan-wg-only` and `hsts` middlewares.
 4. `docker compose up -d`; read the setup token in `docker compose logs sma`.
@@ -108,7 +113,7 @@ sma/
   signal_client.py signal-cli-rest-api REST + receive WebSocket
   immich_client.py the Immich calls SMA uses
   route.py         pure envelope -> jobs/drops decision
-  uploader.py      job pipeline: fetch, dedupe, upload, album add, receipt
+  uploader.py      job pipeline: fetch, dedupe, upload, description, album add, receipt
   groups.py        groups.sync() against GET /v1/groups; admin group actions
   orphans.py       attachments no job references: list, delete, 7-day cleanup
   health.py        the healthcheck behind `python -m sma health`

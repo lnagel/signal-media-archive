@@ -95,7 +95,7 @@ def envelope(
 
 
 def job(id: str = "att1", content_type: str = "image/jpeg") -> NewJob:
-    return NewJob(id, REST_ID, ALBUM, SENDER, TS, content_type)
+    return NewJob(id, REST_ID, ALBUM, SENDER, TS, content_type, "Alice")
 
 
 # -- allowlist ------------------------------------------------------------------
@@ -308,3 +308,34 @@ def test_missing_sender_or_timestamp_drops() -> None:
     assert route(e, ACTIVE) == Route(drop=["att1"])
     e = envelope(att(), timestamp=None)
     assert route(e, ACTIVE) == Route(drop=["att1"])
+
+
+# -- description -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("text", "name", "expected"),
+    [
+        ("Beach day!", "Alice", "Beach day!\nAlice"),
+        ("  Beach day!\n\n ", "Alice", "Beach day!\nAlice"),
+        ("line 1\nline 2", "Alice", "line 1\nline 2\nAlice"),
+        (None, "Alice", "Alice"),
+        ("", "Alice", "Alice"),
+        ("   ", "Alice", "Alice"),
+        ("Hi", None, f"Hi\n{SENDER}"),
+        ("Hi", "", f"Hi\n{SENDER}"),
+        (None, "  ", SENDER),
+    ],
+)
+def test_description_is_text_then_sender(text: str | None, name: str | None, expected: str) -> None:
+    env = envelope(att("a"), att("b"), message=text)
+    env["sourceName"] = name
+    r = route(env, ACTIVE)
+    assert [j.description for j in r.jobs] == [expected, expected]
+
+
+def test_description_without_source_name_key() -> None:
+    env = envelope(att(), message="Hi")
+    del env["sourceName"]
+    (j,) = route(env, ACTIVE).jobs
+    assert j.description == f"Hi\n{SENDER}"

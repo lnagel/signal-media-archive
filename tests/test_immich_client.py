@@ -117,6 +117,11 @@ async def test_calls_and_headers(fake: FakeImmich, client: ImmichClient) -> None
     fake.assets[sha].trashed = True
     assert (await client.check(sha)).action is CheckAction.TRASHED
 
+    await client.set_description(asset_id, "Beach day!\nAlice")
+    await client.set_description(asset_id, "Beach day!\nAlice")  # idempotent
+    assert fake.assets[sha].description == "Beach day!\nAlice"
+    assert fake.calls("PATCH", f"/api/assets/{asset_id}") == 2
+
     await client.add_to_album(created.id, asset_id)
     await client.add_to_album(created.id, asset_id)  # duplicate counts as success
     assert fake.albums[created.id].assets == [asset_id]

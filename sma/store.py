@@ -143,6 +143,8 @@ class NewJob:
     sender_aci: str
     message_ts: int
     content_type: str
+    # Immich asset description: the message text, then the sender's name.
+    description: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -154,6 +156,7 @@ class Job:
     sender_aci: str
     message_ts: int
     content_type: str
+    description: str
     state: JobState
     attempts: int
     next_attempt_at: int
@@ -162,6 +165,9 @@ class Job:
     # Set once the album add succeeded (before the attachment DELETE, I4). Only
     # then does a 404 on the attachment mean "a previous run finished".
     album_added_at: int | None
+    # Set right after this job's own ``POST /assets`` succeeded: the asset is
+    # ours to describe, also on a replay that then sees a duplicate.
+    uploaded_at: int | None
     receipt_sent: bool
     # signal-api refused the read receipt for good (4xx): not sent, not retried.
     receipt_error: str | None
@@ -298,8 +304,15 @@ CREATE INDEX jobs_pending ON jobs (state, next_attempt_at, id);
 CREATE INDEX jobs_message ON jobs (sender_aci, message_ts);
 """
 
+# Version 3: the Immich asset description captured at enqueue, and when this
+# job uploaded its asset itself (only such assets get the description).
+_SCHEMA_V3 = """
+ALTER TABLE jobs ADD COLUMN description TEXT NOT NULL DEFAULT '';
+ALTER TABLE jobs ADD COLUMN uploaded_at INTEGER;
+"""
+
 # Index i upgrades user_version i -> i + 1; SCHEMA_VERSION == len(_MIGRATIONS).
-_MIGRATIONS: list[str] = [_SCHEMA_V1, _SCHEMA_V2]
+_MIGRATIONS: list[str] = [_SCHEMA_V1, _SCHEMA_V2, _SCHEMA_V3]
 SCHEMA_VERSION = len(_MIGRATIONS)
 
 
@@ -327,12 +340,14 @@ def _job(row: sqlite3.Row) -> Job:
         sender_aci=row["sender_aci"],
         message_ts=row["message_ts"],
         content_type=row["content_type"],
+        description=row["description"],
         state=JobState(row["state"]),
         attempts=row["attempts"],
         next_attempt_at=row["next_attempt_at"],
         last_error=row["last_error"],
         asset_id=row["asset_id"],
         album_added_at=row["album_added_at"],
+        uploaded_at=row["uploaded_at"],
         receipt_sent=bool(row["receipt_sent"]),
         receipt_error=row["receipt_error"],
         created_at=row["created_at"],
@@ -540,8 +555,8 @@ class Store:
             for j in jobs:
                 cur = db.execute(
                     "INSERT OR IGNORE INTO jobs (attachment_id, group_id, album_id, sender_aci,"
-                    " message_ts, content_type, next_attempt_at, created_at, updated_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    " message_ts, content_type, description, next_attempt_at, created_at,"
+                    " updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (
                         j.attachment_id,
                         j.group_id,
@@ -549,6 +564,7 @@ class Store:
                         j.sender_aci,
                         j.message_ts,
                         j.content_type,
+                        j.description,
                         t,
                         t,
                         t,
@@ -631,6 +647,17 @@ class Store:
         if cur.rowcount == 0:
             raise KeyError(job_id)
 
+    def mark_uploaded(self, job_id: int, asset_id: str, *, now: int | None = None) -> None:
+        """This job's ``POST /assets`` created the asset. Committed before the description."""
+        t = now_ms() if now is None else now
+        with self._tx() as db:
+            cur = db.execute(
+                "UPDATE jobs SET asset_id = ?, uploaded_at = ?, updated_at = ? WHERE id = ?",
+                (asset_id, t, t, job_id),
+            )
+            if cur.rowcount == 0:
+                raise KeyError(job_id)
+
     def mark_album_added(self, job_id: int, asset_id: str, *, now: int | None = None) -> None:
         """The album add succeeded. Committed before the attachment DELETE (I4)."""
         t = now_ms() if now is None else now
@@ -642,14 +669,22 @@ class Store:
             if cur.rowcount == 0:
                 raise KeyError(job_id)
 
-    def mark_done(self, job_id: int, asset_id: str | None, *, now: int | None = None) -> None:
+    def mark_done(
+        self,
+        job_id: int,
+        asset_id: str | None,
+        *,
+        warning: str | None = None,
+        now: int | None = None,
+    ) -> None:
         """Album add succeeded and the attachment is deleted (or was already gone).
 
         The caller has recorded the album add first (``mark_album_added``).
+        ``warning`` (e.g. the description was refused) is kept as ``last_error``.
         """
         t = now_ms() if now is None else now
         with self._tx() as db:
-            self._finish(db, job_id, JobState.DONE, t, asset_id=asset_id)
+            self._finish(db, job_id, JobState.DONE, t, error=warning, asset_id=asset_id)
             if asset_id is not None:
                 db.execute(
                     "UPDATE groups SET last_upload_at = ?"

@@ -94,9 +94,9 @@ def test_schema_wal_and_reopen(tmp_path: Path) -> None:
     con.close()
 
 
-def test_schema_is_version_2(tmp_path: Path) -> None:
+def test_schema_is_version_3(tmp_path: Path) -> None:
     s = Store(tmp_path / "sma.sqlite3")
-    assert s.schema_version() == SCHEMA_VERSION == 2
+    assert s.schema_version() == SCHEMA_VERSION == 3
     s.close()
 
 
@@ -124,7 +124,7 @@ def test_migration_v1_to_v2_keeps_jobs_and_rekeys_them(tmp_path: Path) -> None:
     con.close()
 
     s = Store(path)
-    assert s.schema_version() == 2
+    assert s.schema_version() == SCHEMA_VERSION
     gif, p1 = sorted(s.jobs(list(JobState)), key=lambda j: j.id)
     assert (gif.id, gif.attachment_id, gif.state, gif.asset_id, gif.album_added_at) == (
         7,
@@ -150,6 +150,51 @@ def test_migration_v1_to_v2_keeps_jobs_and_rekeys_them(tmp_path: Path) -> None:
     indexes = {r[0] for r in s._db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
     assert {"jobs_pending", "jobs_message"} <= indexes
     assert s._db.execute("PRAGMA foreign_key_check").fetchall() == []
+    s.close()
+
+
+def test_migration_v2_to_v3_keeps_jobs_and_adds_description(tmp_path: Path) -> None:
+    path = tmp_path / "sma.sqlite3"
+    con = sqlite3.connect(path)
+    con.executescript(store_mod._SCHEMA_V1)
+    con.executescript(store_mod._SCHEMA_V2)
+    con.execute("PRAGMA user_version = 2")
+    con.execute(
+        "INSERT INTO groups (id, internal_id, state, album_id, first_seen_at, updated_at)"
+        " VALUES (?, 'YWJj', 'active', 'album-1', 1, 1)",
+        (GID,),
+    )
+    con.executemany(
+        "INSERT INTO jobs (id, attachment_id, group_id, album_id, sender_aci, message_ts,"
+        " content_type, state, attempts, next_attempt_at, last_error, asset_id,"
+        " album_added_at, receipt_sent, receipt_error, created_at, updated_at)"
+        " VALUES (?, ?, ?, 'album-1', ?, ?, 'image/jpeg', ?, ?, 5, ?, ?, ?, ?, NULL, 3, 4)",
+        [
+            (7, "gif", GID, SENDER, 1000, "done", 0, None, "asset-1", 9, 1),
+            (8, "gif", GID, OTHER, 1500, "done", 0, None, "asset-1", 9, 1),
+            (9, "p1", GID, SENDER, 2000, "pending", 2, "immich down", None, None, 0),
+        ],
+    )
+    con.commit()
+    con.close()
+
+    s = Store(path)
+    assert s.schema_version() == 3
+    jobs = sorted(s.jobs(list(JobState)), key=lambda j: j.id)
+    assert [(j.id, j.attachment_id, j.state, j.asset_id) for j in jobs] == [
+        (7, "gif", JobState.DONE, "asset-1"),
+        (8, "gif", JobState.DONE, "asset-1"),
+        (9, "p1", JobState.PENDING, None),
+    ]
+    assert all(j.description == "" and j.uploaded_at is None for j in jobs)
+    assert (jobs[2].attempts, jobs[2].last_error) == (2, "immich down")
+    # the pending job carries on without a description (skipped)
+    nxt = s.next_pending_job(now=10)
+    assert nxt is not None
+    assert nxt.id == 9
+    assert s.enqueue([NewJob("p2", GID, "album-1", SENDER, 3000, "image/jpeg", "Hi\nAlice")]) == 1
+    (p2,) = [j for j in s.jobs(list(JobState)) if j.attachment_id == "p2"]
+    assert p2.description == "Hi\nAlice"
     s.close()
 
 
@@ -353,6 +398,24 @@ def test_mark_done_updates_group_last_upload(store: Store) -> None:
     g = store.group(GID)
     assert g is not None
     assert g.last_upload_at == 150
+
+
+def test_mark_uploaded_and_done_with_warning(store: Store) -> None:
+    active_group(store)
+    store.enqueue([new_job("a")], now=100)
+    job = store.next_pending_job(now=100)
+    assert job is not None
+    assert job.uploaded_at is None
+    store.mark_uploaded(job.id, "asset-a", now=120)
+    up = store.job(job.id)
+    assert up is not None
+    assert (up.state, up.asset_id, up.uploaded_at) == (JobState.PENDING, "asset-a", 120)
+    store.mark_done(job.id, "asset-a", warning="description not set: HTTP 403", now=150)
+    done = store.job(job.id)
+    assert done is not None
+    assert (done.state, done.last_error) == (JobState.DONE, "description not set: HTTP 403")
+    with pytest.raises(KeyError):
+        store.mark_uploaded(999, "x")
 
 
 def test_held_flags_group_and_retry_uses_new_album(store: Store) -> None:
