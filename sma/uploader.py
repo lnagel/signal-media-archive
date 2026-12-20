@@ -1,0 +1,164 @@
+"""Uploader task: pending jobs, oldest first, into Immich; then the read receipt.
+
+Per job (spec "Uploader"; every step is idempotent, I3):
+
+1. ``GET /v1/attachments/{id}``; 404 means a previous run finished: ``done``.
+2. SHA-1, ``bulk-upload-check``: accept -> upload; duplicate -> reuse the
+   asset; trashed -> ``trashed``, delete the attachment (I6).
+3. ``POST /api/assets``.
+4. ``PUT /api/albums/{album}/assets``; "duplicate" is success; 400 -> ``held``
+   (attachment kept, group flagged "album unavailable").
+5. ``DELETE /v1/attachments/{id}`` (only now, I4), then ``done``.
+6. When every job of the message is ``done``: read receipt, ``receipt_sent``.
+
+Transient errors (network, 5xx, 401/403/408/429) back off via the store; other
+errors mark the job ``failed`` (Activity page Retry -> ``Store.retry_job``).
+No transaction is held across network I/O: store calls are synchronous and
+happen between awaits. The loop waits on local work only: a wake-up from the
+receiver, the next backoff due time, or a pending receipt retry.
+"""
+
+import asyncio
+import contextlib
+import hashlib
+import logging
+
+import httpx2
+
+from sma.immich_client import (
+    AlbumUnavailable,
+    CheckAction,
+    ImmichClient,
+    upload_filename,
+)
+from sma.signal_client import SignalClient
+from sma.store import Job, Store, now_ms
+
+log = logging.getLogger(__name__)
+
+RECEIPT_RETRY_S = 60.0
+TRANSIENT_STATUS = frozenset({401, 403, 408, 429})
+
+
+def is_transient(e: Exception) -> bool:
+    """Worth retrying with backoff: network trouble, server errors, auth/rate limits."""
+    if isinstance(e, httpx2.HTTPStatusError):
+        code = e.response.status_code
+        return code >= 500 or code in TRANSIENT_STATUS
+    return isinstance(e, httpx2.TransportError)
+
+
+def _describe(e: Exception) -> str:
+    if isinstance(e, httpx2.HTTPStatusError):
+        r = e.response
+        return f"HTTP {r.status_code} from {r.request.method} {r.request.url.path}"
+    return f"{type(e).__name__}: {e}"[:500]
+
+
+class Uploader:
+    def __init__(self, signal: SignalClient, immich: ImmichClient, store: Store, aci: str) -> None:
+        self._signal = signal
+        self._immich = immich
+        self._store = store
+        self._aci = aci
+        self._wake = asyncio.Event()
+        self._stopping = asyncio.Event()
+        self._receipts_owed = False  # a receipt send failed; retry later
+
+    def wake(self) -> None:
+        """New jobs were committed (receiver) or a job was retried (web)."""
+        self._wake.set()
+
+    def stop(self) -> None:
+        """Finish the job in hand, then return from ``run``. Cancelling is safe too (I3)."""
+        self._stopping.set()
+        self._wake.set()
+
+    async def run(self) -> None:
+        log.info("uploader: started")
+        await self.send_owed_receipts()
+        while not self._stopping.is_set():
+            self._wake.clear()  # before looking, so a wake-up during work isn't lost
+            job = self._store.next_pending_job()
+            if job is not None:
+                await self.process(job)
+                continue
+            if self._receipts_owed:
+                await self.send_owed_receipts()
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._wake.wait(), self._sleep_s())
+        log.info("uploader: stopped")
+
+    def _sleep_s(self) -> float | None:
+        due = self._store.next_attempt_due()
+        timeout = None if due is None else max(0.0, (due - now_ms()) / 1000)
+        if self._receipts_owed:
+            timeout = RECEIPT_RETRY_S if timeout is None else min(timeout, RECEIPT_RETRY_S)
+        return timeout
+
+    async def process(self, job: Job) -> None:
+        """Run one job's steps; on error back off (transient) or mark it ``failed``."""
+        try:
+            await self._steps(job)
+        except Exception as e:
+            if is_transient(e):
+                due = self._store.schedule_retry(job.id, _describe(e))
+                log.warning(
+                    "job %d: %s; retry in %.0f s", job.id, _describe(e), (due - now_ms()) / 1000
+                )
+            else:
+                log.exception("job %d failed", job.id)
+                self._store.mark_failed(job.id, _describe(e))
+
+    async def _steps(self, job: Job) -> None:
+        data = await self._signal.get_attachment(job.attachment_id)
+        if data is None:  # a previous run already deleted it after the album add
+            self._store.mark_done(job.id, job.asset_id)
+            await self._receipt(job)
+            return
+
+        check = await self._immich.check(hashlib.sha1(data, usedforsecurity=False).hexdigest())
+        if check.action is CheckAction.TRASHED:
+            self._store.mark_trashed(job.id)  # first: a crash must never turn this into done
+            log.info("job %d: earlier copy is in Immich trash", job.id)
+            try:
+                await self._signal.delete_attachment(job.attachment_id)
+            except Exception as e:
+                log.warning("job %d: deleting attachment failed: %s", job.id, _describe(e))
+            return
+        if check.action is CheckAction.DUPLICATE and check.asset_id is not None:
+            asset_id = check.asset_id
+        else:
+            filename = upload_filename(job.attachment_id, job.content_type)
+            asset_id = await self._immich.upload(data, filename, job.message_ts)
+
+        try:
+            await self._immich.add_to_album(job.album_id, asset_id)
+        except AlbumUnavailable as e:
+            log.warning("job %d held: album %s unavailable (%s)", job.id, job.album_id, e)
+            self._store.mark_held(job.id, f"album unavailable: {e}", asset_id=asset_id)
+            return
+
+        await self._signal.delete_attachment(job.attachment_id)
+        self._store.mark_done(job.id, asset_id)
+        log.info("job %d done: asset %s in album %s", job.id, asset_id, job.album_id)
+        await self._receipt(job)
+
+    async def _receipt(self, job: Job) -> None:
+        if self._store.message_needs_receipt(job.sender_aci, job.message_ts):
+            await self._send_receipt(job.sender_aci, job.message_ts)
+
+    async def send_owed_receipts(self) -> None:
+        """Send every receipt still owed (after a restart or a failed send)."""
+        self._receipts_owed = False
+        for sender, ts in self._store.messages_needing_receipt():
+            await self._send_receipt(sender, ts)
+
+    async def _send_receipt(self, sender: str, ts: int) -> None:
+        try:
+            await self._signal.send_read_receipt(self._aci, sender, ts)
+        except Exception as e:
+            log.warning("read receipt for %s/%d failed: %s", sender, ts, _describe(e))
+            self._receipts_owed = True
+            return
+        self._store.mark_receipt_sent(sender, ts)

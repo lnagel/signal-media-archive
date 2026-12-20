@@ -605,6 +605,17 @@ class Store:
             return False
         return row["done"] == row["n"] and row["sent"] < row["n"]
 
+    def messages_needing_receipt(self) -> list[tuple[str, int]]:
+        """(sender, message ts) of every message that ``message_needs_receipt``."""
+        rows = self._all(
+            "SELECT sender_aci, message_ts FROM jobs WHERE receipt_sent = 0"
+            " GROUP BY sender_aci, message_ts"
+            " HAVING (SELECT count(*) FROM jobs j WHERE j.sender_aci = jobs.sender_aci"
+            "         AND j.message_ts = jobs.message_ts AND j.state != 'done') = 0"
+            " ORDER BY min(id)"
+        )
+        return [(r["sender_aci"], r["message_ts"]) for r in rows]
+
     def mark_receipt_sent(
         self, sender_aci: str, message_ts: int, *, now: int | None = None
     ) -> None:

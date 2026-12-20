@@ -3,7 +3,7 @@
 import asyncio
 import json
 import socket
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -25,6 +25,11 @@ class FakeSignalApi:
     connected: asyncio.Event = field(default_factory=asyncio.Event)
     requests: list[tuple[str, str, Any]] = field(default_factory=list)  # method, path, json
     fail_delete: set[str] = field(default_factory=set)
+    # Optional state; None keeps the fixed default responses below.
+    blobs: dict[str, bytes] | None = None  # stored attachments by id
+    groups: list[dict[str, Any]] | None = None  # GET /v1/groups body
+    accounts: list[dict[str, Any]] | None = None  # GET /v1/accounts body
+    fail_status: dict[str, int] = field(default_factory=dict)  # path -> status for any method
     url: str = ""
 
     def send(self, frame: Any) -> None:
@@ -34,6 +39,36 @@ class FakeSignalApi:
     @property
     def deleted(self) -> list[str]:
         return [p.rsplit("/", 1)[1] for m, p, _ in self.requests if m == "DELETE"]
+
+    @property
+    def receipts(self) -> list[tuple[str, int]]:
+        return [
+            (b["recipient"], b["timestamp"])
+            for m, p, b in self.requests
+            if m == "POST" and p.startswith("/v1/receipts/")
+        ]
+
+    def calls(self, method: str, prefix: str) -> list[str]:
+        return [p for m, p, _ in self.requests if m == method and p.startswith(prefix)]
+
+    def _stateful(self, method: str, path: str) -> Response | None:
+        if (status := self.fail_status.get(path)) is not None:
+            return Response(status_code=status)
+        if method == "GET" and path == "/v1/accounts" and self.accounts is not None:
+            return JSONResponse(self.accounts)
+        if method == "GET" and path.startswith("/v1/groups/") and self.groups is not None:
+            return JSONResponse(self.groups)
+        if self.blobs is None or not path.startswith("/v1/attachments"):
+            return None
+        if method == "GET" and path == "/v1/attachments":
+            return JSONResponse(sorted(self.blobs))
+        attachment_id = path.rsplit("/", 1)[1]
+        if attachment_id not in self.blobs:
+            return Response(status_code=404)
+        if method == "DELETE":
+            del self.blobs[attachment_id]
+            return Response(status_code=204)
+        return Response(self.blobs[attachment_id], media_type="application/octet-stream")
 
     async def _ws(self, ws: WebSocket) -> None:
         await ws.accept()
@@ -57,6 +92,8 @@ class FakeSignalApi:
         payload: Any = json.loads(body) if body else {}
         self.requests.append((request.method, request.url.path, payload))
         path = request.url.path
+        if (stateful := self._stateful(request.method, path)) is not None:
+            return stateful
         if request.method == "DELETE" and path.rsplit("/", 1)[1] in self.fail_delete:
             return Response(status_code=500)
         if request.method == "GET" and path == "/v1/accounts":
@@ -99,21 +136,31 @@ class FakeSignalApi:
 
 
 @asynccontextmanager
-async def running_fake() -> AsyncGenerator[FakeSignalApi]:
-    fake = FakeSignalApi()
+async def serving(
+    app: Starlette, on_exit: Callable[[], None] = lambda: None
+) -> AsyncGenerator[str]:
+    """Serve ``app`` on a free local port; yields its base URL."""
     sock = socket.socket()
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
-    config = uvicorn.Config(fake.app(), lifespan="off", ws="wsproto", log_level="warning")
+    config = uvicorn.Config(app, lifespan="off", ws="wsproto", log_level="warning")
     server = uvicorn.Server(config)
     task = asyncio.create_task(server.serve(sockets=[sock]))
     while not server.started:  # noqa: ASYNC110 - uvicorn exposes only a flag
         await asyncio.sleep(0.01)
-    fake.url = f"http://127.0.0.1:{port}"
     try:
-        yield fake
+        yield f"http://127.0.0.1:{port}"
     finally:
         server.should_exit = True
-        fake.send(CLOSE)  # release a blocked WS handler
+        on_exit()
         await asyncio.wait_for(task, 10)
         sock.close()
+
+
+@asynccontextmanager
+async def running_fake() -> AsyncGenerator[FakeSignalApi]:
+    fake = FakeSignalApi()
+    # on exit, CLOSE releases a blocked WS handler
+    async with serving(fake.app(), on_exit=lambda: fake.send(CLOSE)) as url:
+        fake.url = url
+        yield fake

@@ -355,3 +355,23 @@ def test_last_envelope(store: Store) -> None:
     assert store.last_envelope_at() is None
     store.record_envelope(now=42)
     assert store.last_envelope_at() == 42
+
+
+def test_messages_needing_receipt(store: Store) -> None:
+    store.sync_groups([observed()])
+    store.enqueue(
+        [
+            NewJob("a1", GID, "alb", SENDER, 1, "image/jpeg"),
+            NewJob("a2", GID, "alb", SENDER, 1, "image/jpeg"),
+            NewJob("b1", GID, "alb", SENDER, 2, "image/jpeg"),
+        ]
+    )
+    ids = {j.attachment_id: j.id for j in store.jobs([JobState.PENDING])}
+    assert store.messages_needing_receipt() == []
+    store.mark_done(ids["a1"], "x")
+    store.mark_done(ids["b1"], "y")
+    assert store.messages_needing_receipt() == [(SENDER, 2)]
+    store.mark_done(ids["a2"], "z")
+    assert store.messages_needing_receipt() == [(SENDER, 1), (SENDER, 2)]
+    store.mark_receipt_sent(SENDER, 1)
+    assert store.messages_needing_receipt() == [(SENDER, 2)]
