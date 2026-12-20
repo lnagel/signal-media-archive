@@ -23,8 +23,9 @@ services:
     mem_limit: 768m
 
   sma:
-    # Pin by version and digest in production, e.g. ghcr.io/<you>/signal-media-archive:1.0.0@sha256:...
-    image: ${SMA_IMAGE:-ghcr.io/OWNER/signal-media-archive:latest}
+    # Production should pin a digest from the Image workflow's job summary:
+    # SMA_IMAGE=ghcr.io/lnagel/signal-media-archive@sha256:<digest>
+    image: ${SMA_IMAGE:-ghcr.io/lnagel/signal-media-archive:main}
     restart: unless-stopped
     read_only: true
     tmpfs: [/tmp]

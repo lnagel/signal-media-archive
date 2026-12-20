@@ -18,7 +18,7 @@ uv run python -m sma serve # run the service
 uv run python -m sma health
 ```
 
-Gate (all must be clean before committing; run it locally, there is no CI yet):
+Gate (all must be clean before committing; CI runs the same):
 
 ```bash
 uv run ruff format --check
@@ -27,13 +27,27 @@ uv run ty check
 uv run pytest
 ```
 
-TODO at publish: add CI (this gate plus the Immich contract test) and Renovate.
-
 Image:
 
 ```bash
 docker build -t sma:dev .  # non-root user `sma`, data in /data
 ```
+
+### CI and images
+
+- `.github/workflows/ci.yml` runs the gate above on every push and pull request.
+- `.github/workflows/image.yml` runs on push to `main` (or manually): it
+  requires the gate, then builds `linux/amd64` + `linux/arm64` and pushes
+  `ghcr.io/lnagel/signal-media-archive` with tags `main` and `sha-<short sha>`.
+  `latest` and version tags come with releases.
+- The job summary shows the pushed digest. Deploy by digest, not by tag:
+
+  ```bash
+  docker pull ghcr.io/lnagel/signal-media-archive@sha256:<digest>
+  # .env: SMA_IMAGE=ghcr.io/lnagel/signal-media-archive@sha256:<digest>
+  ```
+
+TODO: the Immich contract test in CI, and Renovate (pin action digests).
 
 ## Deploy
 
