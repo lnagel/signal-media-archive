@@ -53,7 +53,8 @@ def is_transient(e: Exception) -> bool:
     return isinstance(e, httpx2.TransportError)
 
 
-def _describe(e: Exception) -> str:
+def describe_error(e: Exception) -> str:
+    """Short, log- and UI-safe description of an error (no response bodies)."""
     if isinstance(e, httpx2.HTTPStatusError):
         r = e.response
         return f"HTTP {r.status_code} from {r.request.method} {r.request.url.path}"
@@ -107,13 +108,16 @@ class Uploader:
             await self._steps(job)
         except Exception as e:
             if is_transient(e):
-                due = self._store.schedule_retry(job.id, _describe(e))
+                due = self._store.schedule_retry(job.id, describe_error(e))
                 log.warning(
-                    "job %d: %s; retry in %.0f s", job.id, _describe(e), (due - now_ms()) / 1000
+                    "job %d: %s; retry in %.0f s",
+                    job.id,
+                    describe_error(e),
+                    (due - now_ms()) / 1000,
                 )
             else:
                 log.exception("job %d failed", job.id)
-                self._store.mark_failed(job.id, _describe(e))
+                self._store.mark_failed(job.id, describe_error(e))
 
     async def _steps(self, job: Job) -> None:
         data = await self._signal.get_attachment(job.attachment_id)
@@ -134,7 +138,7 @@ class Uploader:
             try:
                 await self._signal.delete_attachment(job.attachment_id)
             except Exception as e:
-                log.warning("job %d: deleting attachment failed: %s", job.id, _describe(e))
+                log.warning("job %d: deleting attachment failed: %s", job.id, describe_error(e))
             return
         if check.action is CheckAction.DUPLICATE and check.asset_id is not None:
             asset_id = check.asset_id
@@ -169,7 +173,7 @@ class Uploader:
         try:
             await self._signal.send_read_receipt(self._aci, sender, ts)
         except Exception as e:
-            log.warning("read receipt for %s/%d failed: %s", sender, ts, _describe(e))
+            log.warning("read receipt for %s/%d failed: %s", sender, ts, describe_error(e))
             self._receipts_owed = True
             return
         self._store.mark_receipt_sent(sender, ts)

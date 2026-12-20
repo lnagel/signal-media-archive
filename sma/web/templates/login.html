@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+{% block title %}Log in{% endblock %}
+{% block content %}
+<h1>Log in</h1>
+{% if locked %}
+<p class="flash error">Too many failed logins. Login is locked for 15 minutes.</p>
+{% else %}
+<form method="post" action="/login" class="stack">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>Admin password <input type="password" name="password" required autofocus
+    autocomplete="current-password"></label>
+  <button>Log in</button>
+</form>
+{% endif %}
+{% endblock %}

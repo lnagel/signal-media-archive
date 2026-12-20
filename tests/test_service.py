@@ -12,7 +12,7 @@ from sma.service import Service
 from sma.signal_client import SignalClient
 from sma.store import GroupState, JobState, Setting, Store
 from tests.fake_immich import KEY, FakeImmich, running_immich
-from tests.fake_signal_api import FakeSignalApi, running_fake
+from tests.fake_signal_api import CLOSE, FakeSignalApi, running_fake
 
 ACI = "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9"
 SENDER = "11111111-2222-3333-4444-555555555555"
@@ -63,7 +63,7 @@ async def test_envelope_to_album_to_receipt(tmp_path: Path) -> None:
     async with running_fake() as fake, running_immich() as immich:
         prepare(fake)
         signal_client = SignalClient(fake.url)
-        service = Service(Config(data_dir=tmp_path), store, signal_client)
+        service = Service(Config(data_dir=tmp_path, host="127.0.0.1", port=0), store, signal_client)
         task = asyncio.create_task(service.run())
 
         await asyncio.sleep(0.2)
@@ -100,9 +100,43 @@ async def test_envelope_to_album_to_receipt(tmp_path: Path) -> None:
     store.close()
 
 
+async def test_settings_change_restarts_workers_with_new_immich(tmp_path: Path) -> None:
+    store = Store(tmp_path / "sma.sqlite3")
+    async with running_fake() as fake, running_immich() as old, running_immich() as new:
+        prepare(fake)
+        configure(store, old)
+        signal_client = SignalClient(fake.url)
+        cfg = Config(data_dir=tmp_path, host="127.0.0.1", port=0)
+        service = Service(cfg, store, signal_client)
+        task = asyncio.create_task(service.run())
+        await until(lambda: len(fake.connections) == 1)
+        web = service._web_server
+        assert web is not None
+        assert web.started  # the admin UI runs in the same loop
+
+        store.set_setting(Setting.IMMICH_URL, new.url)  # what POST /settings/immich does
+        service.settings_changed()
+        await until(lambda: len(fake.connections) == 2)  # receiver reconnected
+        assert service.groups is not None
+        g = await service.groups.approve(GID, new_album_name="Family")
+        assert g.album_id in new.albums  # the new client is in use
+        assert old.albums == {}
+        assert service._web_server is web  # the web isn't restarted
+
+        service.stop()
+        await asyncio.wait_for(task, 5)
+        fake.send(CLOSE)  # release the fake's handler of the first connection, too
+        await signal_client.aclose()
+    store.close()
+
+
 async def test_stop_before_setup_returns(tmp_path: Path) -> None:
     store = Store(tmp_path / "sma.sqlite3")
-    service = Service(Config(data_dir=tmp_path), store, SignalClient("http://127.0.0.1:1"))
+    service = Service(
+        Config(data_dir=tmp_path, host="127.0.0.1", port=0),
+        store,
+        SignalClient("http://127.0.0.1:1"),
+    )
     task = asyncio.create_task(service.run())
     await asyncio.sleep(0.05)
     service.stop()
@@ -117,7 +151,13 @@ async def test_sigterm_exits_cleanly(tmp_path: Path) -> None:
         store = Store(tmp_path / "sma.sqlite3")
         configure(store, immich)
         store.close()
-        env = {**os.environ, "SMA_DATA_DIR": str(tmp_path), "SMA_SIGNAL_API": fake.url}
+        env = {
+            **os.environ,
+            "SMA_DATA_DIR": str(tmp_path),
+            "SMA_SIGNAL_API": fake.url,
+            "SMA_HOST": "127.0.0.1",
+            "SMA_PORT": "0",
+        }
         proc = await asyncio.create_subprocess_exec(
             sys.executable, "-m", "sma", "serve", env=env, stderr=asyncio.subprocess.PIPE
         )

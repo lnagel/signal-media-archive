@@ -506,6 +506,13 @@ class Store:
         )
         return [_job(r) for r in rows]
 
+    def job_counts(self) -> dict[str, dict[JobState, int]]:
+        """Per group id: number of jobs in each state (Groups page)."""
+        counts: dict[str, dict[JobState, int]] = {}
+        for r in self._all("SELECT group_id, state, count(*) AS n FROM jobs GROUP BY 1, 2"):
+            counts.setdefault(r["group_id"], {})[JobState(r["state"])] = r["n"]
+        return counts
+
     def attachment_ids(self) -> set[str]:
         """All attachment ids any job references (for orphan detection)."""
         return {r["attachment_id"] for r in self._all("SELECT attachment_id FROM jobs")}

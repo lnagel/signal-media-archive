@@ -23,6 +23,9 @@ class Config:
     port: int = 8000
     # Sandbox without Traefik only: session cookie without `Secure`, no HSTS.
     insecure_http: bool = False
+    # Peers whose X-Forwarded-* headers uvicorn trusts (Traefik): comma-separated
+    # IPs or CIDRs. Empty (the default): no proxy headers are trusted at all.
+    forwarded_allow_ips: str = ""
 
     @property
     def db_path(self) -> Path:
@@ -52,4 +55,5 @@ def load(env: Mapping[str, str] = os.environ) -> Config:
         host=env.get("SMA_HOST", d.host),
         port=port_num,
         insecure_http=_bool("SMA_INSECURE_HTTP", env.get("SMA_INSECURE_HTTP", "")),
+        forwarded_allow_ips=env.get("SMA_FORWARDED_ALLOW_IPS", "").strip(),
     )

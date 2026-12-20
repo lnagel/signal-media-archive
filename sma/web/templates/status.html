@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+{% block title %}Status{% endblock %}
+{% block content %}
+<h1>Status</h1>
+<table>
+  <tr><th>Bot account</th><td>
+    {% if registered %}<span class="ok">registered</span>
+    {% elif registered is none %}<span class="bad">unknown: {{ account_error }}</span>
+    {% else %}<span class="bad">not registered in signal-api</span>{% endif %}
+    <code>{{ aci or "no ACI" }}</code></td></tr>
+  <tr><th>Immich</th><td>
+    {% if immich_ok %}<span class="ok">reachable</span>
+    {% else %}<span class="bad">{{ immich_error }}</span>{% endif %}
+    <code>{{ immich_url }}</code></td></tr>
+  <tr><th>Workers</th><td>{% if running %}<span class="ok">running</span>{% else %}<span class="bad">not running</span>{% endif %}</td></tr>
+  <tr><th>Health</th><td>
+    {% if problems %}{% for p in problems %}<span class="bad">{{ p }}</span><br>{% endfor %}
+    {% else %}<span class="ok">healthy</span>{% endif %}</td></tr>
+  <tr><th>Last envelope</th><td>{{ last_envelope_at | time }} <small>(information only; quiet groups are normal)</small></td></tr>
+</table>
+
+<h2>Bot profile</h2>
+<p><small>Signal can't read these back from the account; SMA shows what it last set.</small></p>
+<form method="post" action="/profile/name" class="row">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>Profile name <input name="profile_name" required value="{{ profile_name }}"></label>
+  <button>Save name</button>
+</form>
+<form method="post" action="/profile/username" class="row">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>Username <input name="username" required value="{{ username }}" placeholder="name.42"></label>
+  <button>Claim username</button>
+</form>
+<p>Invite link:
+  {% if username_link %}<a href="{{ username_link }}"><code>{{ username_link }}</code></a>
+  {% else %}none yet (claim the username){% endif %}</p>
+<div class="qr-placeholder">QR code not available in this version; share the link above.</div>
+
+<h2>Immich connection</h2>
+<form method="post" action="/settings/immich" class="row">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>URL <input name="immich_url" type="url" required value="{{ immich_url }}"></label>
+  <label>API key <input type="password" name="immich_key" placeholder="unchanged" autocomplete="off"></label>
+  <button>Test and save</button>
+</form>
+{% endblock %}

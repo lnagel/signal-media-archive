@@ -1,0 +1,21 @@
+{% extends "base.html" %}
+{% block title %}Setup{% endblock %}
+{% block content %}
+<h1>First-run setup</h1>
+<p>The one-time setup token is in the service log (<code>docker compose logs sma</code>).</p>
+<form method="post" action="/setup" class="stack">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <label>Setup token <input name="token" required autocomplete="off"></label>
+  <label>Admin password (at least 12 characters)
+    <input type="password" name="password" required minlength="12" autocomplete="new-password"></label>
+  <label>Repeat password
+    <input type="password" name="password_confirm" required minlength="12" autocomplete="new-password"></label>
+  <label>Immich URL <input name="immich_url" type="url" required value="{{ values.immich_url or '' }}"
+    placeholder="https://immich.example.org"></label>
+  <label>Immich API key (signal-archive, 4 permissions)
+    <input type="password" name="immich_key" required autocomplete="off"></label>
+  <label>Bot ACI (Account ID) <input name="bot_aci" required value="{{ values.bot_aci or '' }}"
+    placeholder="dashed UUID or 32 hex characters"></label>
+  <button>Test Immich and save</button>
+</form>
+{% endblock %}

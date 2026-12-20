@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+{% block title %}Activity{% endblock %}
+{% block content %}
+<h1>Activity</h1>
+
+<h2>Needs attention</h2>
+{% if not attention %}<p>Nothing held, trashed or failed.</p>{% else %}
+<table>
+  <tr><th>Job</th><th>Group</th><th>State</th><th>Error</th><th>Updated</th><th></th></tr>
+  {% for j in attention %}
+  <tr>
+    <td>{{ j.id }} <code>{{ j.attachment_id }}</code></td>
+    <td>{{ group_names.get(j.group_id, j.group_id) }}</td>
+    <td>{{ j.state }}</td>
+    <td>{{ j.last_error or "" }}</td>
+    <td>{{ j.updated_at | time }}</td>
+    <td><form method="post" action="/jobs/retry" class="inline">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="job_id" value="{{ j.id }}">
+      <button>Retry</button></form></td>
+  </tr>
+  {% endfor %}
+</table>
+{% endif %}
+
+<h2>Latest uploads</h2>
+{% if not uploads %}<p>No uploads yet.</p>{% else %}
+<table>
+  <tr><th>When</th><th>Group</th><th>Type</th><th>Asset</th><th>Receipt</th></tr>
+  {% for j in uploads %}
+  <tr>
+    <td>{{ j.updated_at | time }}</td>
+    <td>{{ group_names.get(j.group_id, j.group_id) }}</td>
+    <td>{{ j.content_type }}</td>
+    <td><code>{{ j.asset_id or "" }}</code></td>
+    <td>{% if j.receipt_sent %}sent{% else %}waiting{% endif %}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% endif %}
+
+<h2>Orphaned attachments</h2>
+<p><small>Stored in signal-api but referenced by no job. Never uploaded; deleted at startup after 7 days.</small></p>
+{% if orphans_error %}<p class="flash error">Couldn't list attachments: {{ orphans_error }}</p>
+{% elif not orphans %}<p>None.</p>{% else %}
+<table>
+  <tr><th>Attachment</th><th>First seen</th><th></th></tr>
+  {% for o in orphans %}
+  <tr>
+    <td><code>{{ o.attachment_id }}</code></td>
+    <td>{{ o.first_seen_at | time }}</td>
+    <td><form method="post" action="/orphans/delete" class="inline">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="attachment_id" value="{{ o.attachment_id }}">
+      <button class="danger">Delete</button></form></td>
+  </tr>
+  {% endfor %}
+</table>
+{% endif %}
+
+<h2>Audit log</h2>
+{% if not audit %}<p>Empty.</p>{% else %}
+<table>
+  <tr><th>When</th><th>Who</th><th>Action</th><th>Detail</th></tr>
+  {% for a in audit %}
+  <tr><td>{{ a.at | time }}</td><td>{{ a.actor }}</td><td>{{ a.action }}</td><td>{{ a.detail }}</td></tr>
+  {% endfor %}
+</table>
+{% endif %}
+{% endblock %}

@@ -13,6 +13,7 @@ def test_defaults() -> None:
     assert c.signal_api == "http://signal-api:8080"
     assert c.port == 8000
     assert c.insecure_http is False
+    assert c.forwarded_allow_ips == ""  # no proxy trusted
     assert c.db_path == Path("/data/sma.sqlite3")
 
 
@@ -24,9 +25,12 @@ def test_overrides() -> None:
             "SMA_HOST": "127.0.0.1",
             "SMA_PORT": "8123",
             "SMA_INSECURE_HTTP": "true",
+            "SMA_FORWARDED_ALLOW_IPS": " 172.30.0.0/24 ",
         }
     )
-    assert c == Config(Path("/srv/x"), "http://localhost:9000", "127.0.0.1", 8123, True)
+    assert c == Config(
+        Path("/srv/x"), "http://localhost:9000", "127.0.0.1", 8123, True, "172.30.0.0/24"
+    )
 
 
 @pytest.mark.parametrize("env", [{"SMA_PORT": "x"}, {"SMA_INSECURE_HTTP": "maybe"}])

@@ -1,0 +1,16 @@
+{% macro album_select(albums, selected, new_album, new_label) -%}
+<select name="album">
+  <option value="{{ new_album }}"{% if selected == new_album %} selected{% endif %}>{{ new_label }}</option>
+  {% for a in albums %}
+  <option value="{{ a.id }}"{% if a.id == selected %} selected{% endif %}>{{ a.name }} ({{ a.asset_count }})</option>
+  {% endfor %}
+</select>
+{%- endmacro %}
+
+{% macro action(url, csrf, group_id, label, confirm_class="") -%}
+<form method="post" action="{{ url }}" class="inline">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <input type="hidden" name="group_id" value="{{ group_id }}">
+  <button class="{{ confirm_class }}">{{ label }}</button>
+</form>
+{%- endmacro %}

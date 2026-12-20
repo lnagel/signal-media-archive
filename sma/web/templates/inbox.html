@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% from "_macros.html" import album_select, action %}
+{% block title %}Inbox{% endblock %}
+{% block content %}
+<h1>Inbox</h1>
+<form method="post" action="/inbox/refresh" class="inline">
+  <input type="hidden" name="csrf" value="{{ csrf }}">
+  <button>Refresh</button>
+</form>
+{% if albums_error %}<p class="flash error">Albums unavailable: {{ albums_error }}</p>{% endif %}
+{% if not groups %}<p>No groups waiting for review.</p>{% else %}
+<table>
+  <tr><th>Group</th><th>State</th><th>Members</th><th>First seen</th><th>Approve with album</th><th></th></tr>
+  {% for g in groups %}
+  <tr>
+    <td>{{ g.name or g.id }}</td>
+    <td>{{ g.state }}</td>
+    <td>{{ g.member_count }}</td>
+    <td>{{ g.first_seen_at | time }}</td>
+    <td>
+      <form method="post" action="/groups/approve" class="inline">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="group_id" value="{{ g.id }}">
+        {{ album_select(albums, preselect[g.id], new_album, 'New album "' ~ (g.name or "Signal group") ~ '"') }}
+        <button>Approve</button>
+      </form>
+    </td>
+    <td>{{ action("/groups/decline", csrf, g.id, "Decline", "danger") }}</td>
+  </tr>
+  {% endfor %}
+</table>
+{% endif %}
+{% endblock %}

@@ -48,9 +48,22 @@ sma/
   orphans.py       attachments no job references: list, delete, 7-day cleanup
   health.py        the healthcheck behind `python -m sma health`
   service.py       `serve`: receiver + uploader + startup work + web in one loop
-  web/             FastAPI + Jinja + HTMX admin UI
+  web/             admin UI: FastAPI + Jinja, plain forms (no JavaScript),
+                   uvicorn inside the service's event loop
 tests/             pytest (hermetic; Immich integration tests are opt-in:
                    SMA_IT_IMMICH_URL=... SMA_IT_IMMICH_KEY=... uv run pytest)
 ```
 
-Not all modules exist yet; the layout is the target.
+## Configuration (environment)
+
+| Variable | Default | |
+|---|---|---|
+| `SMA_DATA_DIR` | `/data` | SQLite database |
+| `SMA_SIGNAL_API` | `http://signal-api:8080` | signal-cli-rest-api |
+| `SMA_HOST`, `SMA_PORT` | `0.0.0.0`, `8000` | web UI |
+| `SMA_FORWARDED_ALLOW_IPS` | empty | IPs/CIDRs (Traefik) whose `X-Forwarded-*` headers are trusted; empty trusts none |
+| `SMA_INSECURE_HTTP` | `false` | sandbox without TLS only: no `Secure` cookie flag, no HSTS |
+
+Everything else (Immich URL and key, bot ACI, admin password, profile name,
+username) is set in the web UI and stored in SQLite. On first start the log
+shows a one-time setup token for the Setup page.

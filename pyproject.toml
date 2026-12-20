@@ -38,7 +38,7 @@ target-version = "py315"
 select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "ASYNC", "S", "PT"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["S101"]
+"tests/**" = ["S101", "S105", "S106"]  # asserts; fake test passwords and tokens
 
 [tool.ty.environment]
 python-version = "3.15"

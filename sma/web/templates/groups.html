@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+{% from "_macros.html" import album_select, action %}
+{% block title %}Groups{% endblock %}
+{% block content %}
+<h1>Groups</h1>
+{% if albums_error %}<p class="flash error">Albums unavailable: {{ albums_error }}</p>{% endif %}
+{% if not groups %}<p>No approved groups yet. See the Inbox.</p>{% else %}
+<table>
+  <tr><th>Group</th><th>State</th><th>Album</th><th>Last upload</th><th>Jobs</th><th>Actions</th></tr>
+  {% for g in groups %}
+  <tr>
+    <td>{{ g.name or g.id }}</td>
+    <td>{{ g.state }}</td>
+    <td>{% if g.album_id %}{{ album_names.get(g.album_id, g.album_id) }}{% else %}–{% endif %}
+      {% if g.album_unavailable %}<br><span class="bad">album unavailable</span>{% endif %}</td>
+    <td>{{ g.last_upload_at | time }}</td>
+    <td>{% for state, n in counts.get(g.id, {}).items() %}{{ state }} {{ n }}{% if not loop.last %} · {% endif %}{% else %}none{% endfor %}</td>
+    <td>
+      {% if g.state == "active" %}{{ action("/groups/pause", csrf, g.id, "Pause") }}{% endif %}
+      {% if g.state == "paused" %}{{ action("/groups/resume", csrf, g.id, "Resume") }}{% endif %}
+      {% if g.state != "left" %}
+      <form method="post" action="/groups/album" class="inline">
+        <input type="hidden" name="csrf" value="{{ csrf }}">
+        <input type="hidden" name="group_id" value="{{ g.id }}">
+        {{ album_select(albums, g.album_id, new_album, 'New album "' ~ (g.name or "Signal group") ~ '"') }}
+        <button>Change album</button>
+      </form>
+      {{ action("/groups/leave", csrf, g.id, "Leave", "danger") }}
+      {% endif %}
+    </td>
+  </tr>
+  {% endfor %}
+</table>
+{% endif %}
+{% endblock %}

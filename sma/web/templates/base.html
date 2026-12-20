@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{% block title %}{% endblock %} · Signal Media Archive</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header>
+  <strong>Signal Media Archive</strong>
+  {% if admin %}
+  <nav>
+    <a href="/status">Status</a>
+    <a href="/inbox">Inbox</a>
+    <a href="/groups">Groups</a>
+    <a href="/activity">Activity</a>
+    <form method="post" action="/logout" class="inline">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <button>Log out</button>
+    </form>
+  </nav>
+  {% endif %}
+</header>
+<main>
+  {% if flash %}<p class="flash{% if flash_error %} error{% endif %}">{{ flash }}</p>{% endif %}
+  {% if error %}<p class="flash error">{{ error }}</p>{% endif %}
+  {% block content %}{% endblock %}
+</main>
+</body>
+</html>

@@ -1,0 +1,29 @@
+/* Signal Media Archive admin UI: one small stylesheet, no framework. */
+* { box-sizing: border-box; }
+body { margin: 0; font: 15px/1.45 system-ui, sans-serif; color: #1d2329; background: #f6f7f9; }
+header { display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; padding: .6rem 1.2rem;
+  background: #1d2329; color: #fff; }
+header nav { display: flex; gap: .9rem; align-items: center; }
+header a { color: #cfe3ff; text-decoration: none; }
+header a:hover { text-decoration: underline; }
+main { max-width: 72rem; padding: 1rem 1.2rem 3rem; }
+h1 { font-size: 1.4rem; margin: .4rem 0 1rem; }
+h2 { font-size: 1.1rem; margin: 1.8rem 0 .6rem; }
+table { border-collapse: collapse; width: 100%; background: #fff; }
+th, td { text-align: left; vertical-align: top; padding: .4rem .6rem; border-bottom: 1px solid #e2e5e9; }
+th { font-weight: 600; background: #eef0f3; }
+code { font-size: .85em; word-break: break-all; }
+form.inline { display: inline; }
+form.row { display: flex; flex-wrap: wrap; gap: .6rem; align-items: end; margin: .5rem 0; }
+form.stack { display: grid; gap: .8rem; max-width: 30rem; }
+label { display: grid; gap: .2rem; font-size: .9rem; }
+input, select, button { font: inherit; padding: .3rem .5rem; border: 1px solid #b8bec6; border-radius: 4px; }
+button { background: #2563eb; color: #fff; border-color: #2563eb; cursor: pointer; }
+header button { background: transparent; border-color: #8a96a3; }
+button.danger { background: #b42318; border-color: #b42318; }
+.flash { padding: .5rem .8rem; background: #e7f6ec; border-left: 4px solid #1a7f37; }
+.flash.error { background: #fdecea; border-color: #b42318; }
+.ok { color: #1a7f37; font-weight: 600; }
+.bad { color: #b42318; font-weight: 600; }
+.qr-placeholder { display: grid; place-items: center; width: 12rem; height: 12rem; padding: 1rem;
+  border: 2px dashed #b8bec6; color: #5b6570; text-align: center; font-size: .85rem; }
