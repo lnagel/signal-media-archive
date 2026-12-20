@@ -25,5 +25,4 @@ button.danger { background: #b42318; border-color: #b42318; }
 .flash.error { background: #fdecea; border-color: #b42318; }
 .ok { color: #1a7f37; font-weight: 600; }
 .bad { color: #b42318; font-weight: 600; }
-.qr-placeholder { display: grid; place-items: center; width: 12rem; height: 12rem; padding: 1rem;
-  border: 2px dashed #b8bec6; color: #5b6570; text-align: center; font-size: .85rem; }
+.copyable { user-select: all; overflow-wrap: anywhere; }

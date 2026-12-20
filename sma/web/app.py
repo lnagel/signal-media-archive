@@ -15,6 +15,7 @@ import logging
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
@@ -25,7 +26,7 @@ from starlette.datastructures import FormData
 from sma.aci import normalize_aci
 from sma.groups import Groups
 from sma.health import problems
-from sma.immich_client import Album, ImmichClient, writable_albums
+from sma.immich_client import Album, ImmichClient, key_user_id, writable_albums
 from sma.orphans import delete_orphan, list_orphans
 from sma.store import Group, GroupState, InvalidTransition, JobState, Setting
 from sma.uploader import describe_error
@@ -192,6 +193,36 @@ async def _albums(web: Web) -> list[Album]:
     return await web.service.immich.albums()
 
 
+def _writable(web: Web, albums: list[Album]) -> tuple[list[Album], bool]:
+    """The picker's albums, and whether SMA knows its Immich user (else the safe fallback).
+
+    Keeps ``Setting.IMMICH_USER_ID`` in step with what ``albums`` show.
+    """
+    store = web.service.store
+    known = store.get_setting(Setting.IMMICH_USER_ID)
+    me = key_user_id(albums, known)
+    if me != known:
+        if me is None:
+            store.delete_setting(Setting.IMMICH_USER_ID)  # no longer in every album: stale
+        else:
+            store.set_setting(Setting.IMMICH_USER_ID, me)
+    return writable_albums(albums, me), me is not None
+
+
+def _immich_url_error(url: str, insecure_http: bool) -> str:
+    """Why ``url`` is no acceptable Immich URL, or "" if it is.
+
+    Only ``https://`` (I7); ``http://`` too with ``SMA_INSECURE_HTTP``.
+    """
+    parts = urlsplit(url)
+    allowed = ("https", "http") if insecure_http else ("https",)
+    if parts.scheme.lower() not in allowed or not parts.hostname:
+        if insecure_http:
+            return "The Immich URL must start with https:// or http://."
+        return "The Immich URL must start with https:// (http:// only with SMA_INSECURE_HTTP)."
+    return ""
+
+
 async def _test_immich(url: str, key: str) -> str:
     """``GET /api/albums`` with the given URL and key: "" if fine, else the error."""
     client = ImmichClient(url, key)
@@ -207,7 +238,7 @@ async def _album_choice(web: Web, form: FormData, group: Group) -> tuple[str | N
     choice = _field(form, "album")
     if choice == NEW_ALBUM:
         return None, group.name or "Signal group"
-    if choice not in {a.id for a in writable_albums(await _albums(web))}:
+    if choice not in {a.id for a in _writable(web, await _albums(web))[0]}:
         raise ValueError("pick an album signal-archive can add photos to")
     return choice, None
 
@@ -310,6 +341,8 @@ def _setup_routes(app: FastAPI) -> None:
         url, key = values["immich_url"], _field(form, "immich_key")
         if not url or not key:
             return fail("Immich URL and API key are required.")
+        if error := _immich_url_error(url, web.service.cfg.insecure_http):
+            return fail(error)
         if error := await _test_immich(url, key):
             return fail(f"Immich test (GET /api/albums) failed: {error}")
 
@@ -408,8 +441,12 @@ def _status_routes(app: FastAPI) -> None:
         key = new_key or store.get_setting(Setting.IMMICH_KEY) or ""
         if not url or not key:
             return _back(request, "/status", "Immich URL and API key are required.", error=True)
+        if error := _immich_url_error(url, web.service.cfg.insecure_http):
+            return _back(request, "/status", f"Not saved: {error}", error=True)
         if error := await _test_immich(url, key):
             return _back(request, "/status", f"Not saved: Immich test failed: {error}", error=True)
+        if new_key or url != store.get_setting(Setting.IMMICH_URL):
+            store.delete_setting(Setting.IMMICH_USER_ID)  # the key may belong to another user
         store.set_setting(Setting.IMMICH_URL, url)
         store.set_setting(Setting.IMMICH_KEY, key)
         detail = f"url={url} key={'changed' if new_key else 'unchanged'}"
@@ -457,7 +494,7 @@ def _group_routes(app: FastAPI) -> None:
         web = _require_admin(request)
         groups = web.service.store.groups([GroupState.NEEDS_REVIEW, GroupState.INVITED])
         albums, albums_error = await _check(_albums(web))
-        writable = writable_albums(albums or [])
+        writable, user_known = _writable(web, albums or [])
         ids = {a.id for a in writable}
         preselect = {
             g.id: g.previous_album_id if g.previous_album_id in ids else NEW_ALBUM for g in groups
@@ -468,6 +505,7 @@ def _group_routes(app: FastAPI) -> None:
             groups=groups,
             albums=writable,
             albums_error=albums_error,
+            user_unknown=albums is not None and not user_known,
             preselect=preselect,
             new_album=NEW_ALBUM,
         )
@@ -542,14 +580,16 @@ def _group_routes(app: FastAPI) -> None:
         store = web.service.store
         groups = store.groups([GroupState.ACTIVE, GroupState.PAUSED, GroupState.LEFT])
         albums, albums_error = await _check(_albums(web))
+        writable, user_known = _writable(web, albums or [])
         return _render(
             request,
             "groups.html",
             groups=groups,
             counts=store.job_counts(),
             album_names={a.id: a.name for a in albums or []},
-            albums=writable_albums(albums or []),
+            albums=writable,
             albums_error=albums_error,
+            user_unknown=albums is not None and not user_known,
             new_album=NEW_ALBUM,
         )
 

@@ -12,9 +12,9 @@ change the DB in one short transaction; no transaction spans network I/O.
 import asyncio
 import logging
 
-from sma.immich_client import ImmichClient
+from sma.immich_client import ImmichClient, owner_id
 from sma.signal_client import SignalClient
-from sma.store import ADMIN_TRANSITIONS, Group, GroupState, InvalidTransition, Store
+from sma.store import ADMIN_TRANSITIONS, Group, GroupState, InvalidTransition, Setting, Store
 
 log = logging.getLogger(__name__)
 
@@ -60,7 +60,10 @@ class Groups:
 
     async def _album_id(self, album_id: str | None, new_album_name: str | None) -> str:
         if new_album_name is not None:
-            return (await self._immich.create_album(new_album_name)).id
+            album = await self._immich.create_album(new_album_name)
+            if (me := owner_id(album)) is not None:  # the key's user created it: that's "me"
+                self._store.set_setting(Setting.IMMICH_USER_ID, me)
+            return album.id
         if album_id is None:
             raise ValueError("pick an album or create a new one")
         return album_id

@@ -93,33 +93,31 @@ def test_schema_wal_and_reopen(tmp_path: Path) -> None:
     con.close()
 
 
-def test_migrates_v2_database_keeping_jobs(tmp_path: Path) -> None:
-    path = tmp_path / "sma.sqlite3"
-    con = sqlite3.connect(path, isolation_level=None)
-    for sql in store_mod._MIGRATIONS[:2]:
-        con.executescript(sql)
-    con.execute("PRAGMA user_version = 2")
-    con.execute(
-        "INSERT INTO groups (id, internal_id, state, first_seen_at, updated_at)"
-        " VALUES (?, 'YWJj', 'active', 1, 1)",
-        (GID,),
-    )
-    con.execute(
-        "INSERT INTO jobs (attachment_id, group_id, album_id, sender_aci, message_ts,"
-        " content_type, next_attempt_at, created_at, updated_at)"
-        " VALUES ('a', ?, 'album-1', ?, 1, 'image/jpeg', 1, 1, 1)",
-        (GID, SENDER),
-    )
-    con.close()
-    s = Store(path)
-    assert s.schema_version() == SCHEMA_VERSION == 3
-    (job,) = s.jobs([JobState.PENDING])
-    assert job.album_added_at is None
-    s.mark_album_added(job.id, "asset-1", now=5)
-    j = s.job(job.id)
-    assert j is not None
-    assert (j.asset_id, j.album_added_at, j.state) == ("asset-1", 5, JobState.PENDING)
+def test_schema_is_version_1(tmp_path: Path) -> None:
+    s = Store(tmp_path / "sma.sqlite3")
+    assert s.schema_version() == SCHEMA_VERSION == 1
     s.close()
+
+
+def test_read_only_never_writes_or_migrates(tmp_path: Path) -> None:
+    path = tmp_path / "sma.sqlite3"
+    sqlite3.connect(path).close()  # an existing, empty database (user_version 0)
+    ro = Store(path, read_only=True)
+    assert ro.schema_version() == 0  # not migrated
+    assert ro._db.execute("PRAGMA journal_mode").fetchone()[0] == "delete"  # no pragmas set
+    ro.close()
+
+    rw = Store(path)
+    rw.set_setting(Setting.BOT_ACI, SENDER)
+    ro = Store(path, read_only=True)
+    assert ro.get_setting(Setting.BOT_ACI) == SENDER  # sees the writer's data
+    with pytest.raises(sqlite3.OperationalError, match="readonly"):
+        ro.set_setting(Setting.BOT_ACI, "x")
+    ro.close()
+    rw.close()
+    with pytest.raises(sqlite3.OperationalError):
+        Store(tmp_path / "missing.sqlite3", read_only=True).get_setting(Setting.BOT_ACI)
+    assert not (tmp_path / "missing.sqlite3").exists()
 
 
 def test_newer_schema_refused(tmp_path: Path) -> None:
@@ -404,3 +402,25 @@ def test_messages_needing_receipt(store: Store) -> None:
     assert store.messages_needing_receipt() == [(SENDER, 1), (SENDER, 2)]
     store.mark_receipt_sent(SENDER, 1)
     assert store.messages_needing_receipt() == [(SENDER, 2)]
+
+
+def test_refused_receipt_is_not_owed_again(store: Store) -> None:
+    store.sync_groups([observed()])
+    store.enqueue([NewJob("a1", GID, "alb", SENDER, 1, "image/jpeg")])
+    (job,) = store.jobs([JobState.PENDING])
+    store.mark_done(job.id, "x")
+    assert store.messages_needing_receipt() == [(SENDER, 1)]
+    store.mark_receipt_failed(SENDER, 1, "HTTP 400 from POST /v1/receipts/x", now=7)
+    assert store.messages_needing_receipt() == []
+    assert not store.message_needs_receipt(SENDER, 1)
+    j = store.job(job.id)
+    assert j is not None
+    assert (j.receipt_sent, j.receipt_error) == (False, "HTTP 400 from POST /v1/receipts/x")
+    (entry,) = store.audit_log()
+    assert (entry.actor, entry.action) == ("uploader", "receipt_failed")
+
+
+def test_delete_setting(store: Store) -> None:
+    store.set_setting(Setting.IMMICH_USER_ID, "u")
+    store.delete_setting(Setting.IMMICH_USER_ID)
+    assert store.get_setting(Setting.IMMICH_USER_ID) is None

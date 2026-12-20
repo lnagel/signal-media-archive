@@ -18,7 +18,7 @@ uv run python -m sma serve # run the service
 uv run python -m sma health
 ```
 
-Gate (all must be clean before committing; CI runs the same):
+Gate (all must be clean before committing; run it locally, there is no CI yet):
 
 ```bash
 uv run ruff format --check
@@ -26,6 +26,8 @@ uv run ruff check
 uv run ty check
 uv run pytest
 ```
+
+TODO at publish: add CI (this gate plus the Immich contract test) and Renovate.
 
 Image:
 
@@ -125,7 +127,7 @@ tests/             pytest (hermetic; Immich integration tests are opt-in:
 | `SMA_SIGNAL_API` | `http://signal-api:8080` | signal-cli-rest-api |
 | `SMA_HOST`, `SMA_PORT` | `0.0.0.0`, `8000` | web UI |
 | `SMA_FORWARDED_ALLOW_IPS` | empty | IPs/CIDRs (Traefik) whose `X-Forwarded-*` headers are trusted; empty trusts none |
-| `SMA_INSECURE_HTTP` | `false` | sandbox without TLS only: no `Secure` cookie flag, no HSTS |
+| `SMA_INSECURE_HTTP` | `false` | sandbox without TLS only: no `Secure` cookie flag, no HSTS, and an `http://` Immich URL is accepted (otherwise only `https://`) |
 
 Everything else (Immich URL and key, bot ACI, admin password, profile name,
 username) is set in the web UI and stored in SQLite. On first start the log

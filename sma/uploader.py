@@ -19,7 +19,12 @@ Transient errors (network, 5xx, 401/403/408/429) back off via the store; other
 errors mark the job ``failed`` (Activity page Retry -> ``Store.retry_job``).
 No transaction is held across network I/O: store calls are synchronous and
 happen between awaits. The loop waits on local work only: a wake-up from the
-receiver, the next backoff due time, or a pending receipt retry.
+receiver or the web, or the next job backoff due time.
+
+Read receipts owed after a failed send are retried only at startup and when
+the uploader is woken (new work), never on a timer. A transient failure
+(network, 5xx) leaves the receipt owed; any other HTTP error (4xx) is recorded
+with ``Store.mark_receipt_failed`` and the receipt is not retried.
 """
 
 import asyncio
@@ -40,7 +45,6 @@ from sma.store import Job, Store, now_ms
 
 log = logging.getLogger(__name__)
 
-RECEIPT_RETRY_S = 60.0
 ATTACHMENT_GONE = "attachment no longer available in signal-api"
 TRANSIENT_STATUS = frozenset({401, 403, 408, 429})
 
@@ -69,7 +73,7 @@ class Uploader:
         self._aci = aci
         self._wake = asyncio.Event()
         self._stopping = asyncio.Event()
-        self._receipts_owed = False  # a receipt send failed; retry later
+        self._receipts_owed = False  # a receipt send failed transiently; retry on wake
 
     def wake(self) -> None:
         """New jobs were committed (receiver) or a job was retried (web)."""
@@ -84,23 +88,22 @@ class Uploader:
         log.info("uploader: started")
         await self.send_owed_receipts()
         while not self._stopping.is_set():
+            woken = self._wake.is_set()
             self._wake.clear()  # before looking, so a wake-up during work isn't lost
+            if woken and self._receipts_owed:
+                await self.send_owed_receipts()
             job = self._store.next_pending_job()
             if job is not None:
                 await self.process(job)
                 continue
-            if self._receipts_owed:
-                await self.send_owed_receipts()
             with contextlib.suppress(TimeoutError):
                 await asyncio.wait_for(self._wake.wait(), self._sleep_s())
         log.info("uploader: stopped")
 
     def _sleep_s(self) -> float | None:
+        """Until the next job backoff is due; None (only a wake-up) when there is none."""
         due = self._store.next_attempt_due()
-        timeout = None if due is None else max(0.0, (due - now_ms()) / 1000)
-        if self._receipts_owed:
-            timeout = RECEIPT_RETRY_S if timeout is None else min(timeout, RECEIPT_RETRY_S)
-        return timeout
+        return None if due is None else max(0.0, (due - now_ms()) / 1000)
 
     async def process(self, job: Job) -> None:
         """Run one job's steps; on error back off (transient) or mark it ``failed``."""
@@ -164,16 +167,36 @@ class Uploader:
             await self._send_receipt(job.sender_aci, job.message_ts)
 
     async def send_owed_receipts(self) -> None:
-        """Send every receipt still owed (after a restart or a failed send)."""
+        """Send every receipt still owed (at startup, and on wake after a failed send).
+
+        Stops at the first transient failure: signal-api is likely down, and
+        the rest stay owed for the next wake-up.
+        """
         self._receipts_owed = False
         for sender, ts in self._store.messages_needing_receipt():
-            await self._send_receipt(sender, ts)
+            if not await self._send_receipt(sender, ts):
+                return
 
-    async def _send_receipt(self, sender: str, ts: int) -> None:
+    async def _send_receipt(self, sender: str, ts: int) -> bool:
+        """Send one receipt. False if it failed transiently and is still owed."""
         try:
             await self._signal.send_read_receipt(self._aci, sender, ts)
-        except Exception as e:
-            log.warning("read receipt for %s/%d failed: %s", sender, ts, describe_error(e))
-            self._receipts_owed = True
-            return
+        except httpx2.HTTPStatusError as e:
+            if is_transient(e):
+                return self._owe_receipt(sender, ts, e)
+            log.error(
+                "read receipt for %s/%d refused, not retried: %s", sender, ts, describe_error(e)
+            )
+            self._store.mark_receipt_failed(sender, ts, describe_error(e))
+            return True
+        except Exception as e:  # network trouble or anything unexpected: keep it owed
+            return self._owe_receipt(sender, ts, e)
         self._store.mark_receipt_sent(sender, ts)
+        return True
+
+    def _owe_receipt(self, sender: str, ts: int, e: Exception) -> bool:
+        log.warning(
+            "read receipt for %s/%d failed, retried on next wake: %s", sender, ts, describe_error(e)
+        )
+        self._receipts_owed = True
+        return False

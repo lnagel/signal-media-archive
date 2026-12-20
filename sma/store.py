@@ -43,6 +43,9 @@ class Setting(StrEnum):
     USERNAME = "username"
     USERNAME_LINK = "username_link"
     SESSION_KEY = "session_key"
+    # The Immich user the API key belongs to, learned from albums (see
+    # ``immich_client.key_user_id``). Cleared when the Immich URL or key changes.
+    IMMICH_USER_ID = "immich_user_id"
 
 
 class GroupState(StrEnum):
@@ -156,6 +159,8 @@ class Job:
     # then does a 404 on the attachment mean "a previous run finished".
     album_added_at: int | None
     receipt_sent: bool
+    # signal-api refused the read receipt for good (4xx): not sent, not retried.
+    receipt_error: str | None
     created_at: int
     updated_at: int
 
@@ -177,6 +182,8 @@ class AuditEntry:
     detail: str
 
 
+# Version 1 is the first deployed schema. Later changes append a migration to
+# ``_MIGRATIONS``; ``PRAGMA user_version`` records how many have run.
 _SCHEMA_V1 = """
 CREATE TABLE settings (
     key   TEXT PRIMARY KEY,
@@ -212,7 +219,10 @@ CREATE TABLE jobs (
     next_attempt_at INTEGER NOT NULL,
     last_error      TEXT,
     asset_id        TEXT,
+    -- set once the album add succeeded, before the attachment DELETE (I4)
+    album_added_at  INTEGER,
     receipt_sent    INTEGER NOT NULL DEFAULT 0,
+    receipt_error   TEXT,
     created_at      INTEGER NOT NULL,
     updated_at      INTEGER NOT NULL
 );
@@ -235,26 +245,17 @@ CREATE TABLE runtime (
     last_envelope_at   INTEGER
 );
 INSERT INTO runtime (id) VALUES (1);
-"""
 
-# signal-api lists attachments without timestamps, so an orphan's age is
-# counted from when SMA first saw it.
-_SCHEMA_V2 = """
+-- signal-api lists attachments without timestamps, so an orphan's age is
+-- counted from when SMA first saw it.
 CREATE TABLE orphans (
     attachment_id TEXT PRIMARY KEY,
     first_seen_at INTEGER NOT NULL
 );
 """
 
-# The album add succeeded (set before the attachment DELETE). Jobs from before
-# this column existed: a pending job's attachment is still there (deleted only
-# after the album add and directly followed by ``done``), so NULL is safe.
-_SCHEMA_V3 = """
-ALTER TABLE jobs ADD COLUMN album_added_at INTEGER;
-"""
-
 # Index i upgrades user_version i -> i + 1; SCHEMA_VERSION == len(_MIGRATIONS).
-_MIGRATIONS: list[str] = [_SCHEMA_V1, _SCHEMA_V2, _SCHEMA_V3]
+_MIGRATIONS: list[str] = [_SCHEMA_V1]
 SCHEMA_VERSION = len(_MIGRATIONS)
 
 
@@ -289,13 +290,24 @@ def _job(row: sqlite3.Row) -> Job:
         asset_id=row["asset_id"],
         album_added_at=row["album_added_at"],
         receipt_sent=bool(row["receipt_sent"]),
+        receipt_error=row["receipt_error"],
         created_at=row["created_at"],
         updated_at=row["updated_at"],
     )
 
 
 class Store:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, read_only: bool = False) -> None:
+        """Open (and create or migrate) the database.
+
+        ``read_only`` (``python -m sma health``, a second process): open the
+        existing file with ``mode=ro``; no pragmas, no migration, no writes.
+        """
+        if read_only:
+            uri = f"{path.absolute().as_uri()}?mode=ro"
+            self._db = sqlite3.connect(uri, uri=True, isolation_level=None, timeout=5.0)
+            self._db.row_factory = sqlite3.Row
+            return
         path.parent.mkdir(parents=True, exist_ok=True)
         # isolation_level=None: no implicit transactions; _tx() opens them.
         self._db = sqlite3.connect(path, isolation_level=None, timeout=5.0)
@@ -361,6 +373,10 @@ class Store:
                 " ON CONFLICT (key) DO UPDATE SET value = excluded.value",
                 (key, value),
             )
+
+    def delete_setting(self, key: Setting) -> None:
+        with self._tx() as db:
+            db.execute("DELETE FROM settings WHERE key = ?", (key,))
 
     # -- groups -----------------------------------------------------------
 
@@ -642,17 +658,19 @@ class Store:
                 raise InvalidTransition(f"job {job_id} is not held, trashed or failed")
 
     def message_needs_receipt(self, sender_aci: str, message_ts: int) -> bool:
-        """True when every job of the message is ``done`` and no receipt was sent yet."""
+        """True when every job of the message is ``done`` and no receipt was sent
+        yet, nor refused for good (``receipt_error``)."""
         row = self._one(
             "SELECT count(*) AS n,"
             " sum(state = 'done') AS done,"
-            " sum(receipt_sent) AS sent"
+            " sum(receipt_sent) AS sent,"
+            " count(receipt_error) AS refused"
             " FROM jobs WHERE sender_aci = ? AND message_ts = ?",
             (sender_aci, message_ts),
         )
         if row is None or row["n"] == 0:
             return False
-        return row["done"] == row["n"] and row["sent"] < row["n"]
+        return row["done"] == row["n"] and row["sent"] < row["n"] and row["refused"] == 0
 
     def messages_needing_receipt(self) -> list[tuple[str, int]]:
         """(sender, message ts) of every message that ``message_needs_receipt``."""
@@ -660,7 +678,8 @@ class Store:
             "SELECT sender_aci, message_ts FROM jobs WHERE receipt_sent = 0"
             " GROUP BY sender_aci, message_ts"
             " HAVING (SELECT count(*) FROM jobs j WHERE j.sender_aci = jobs.sender_aci"
-            "         AND j.message_ts = jobs.message_ts AND j.state != 'done') = 0"
+            "         AND j.message_ts = jobs.message_ts"
+            "         AND (j.state != 'done' OR j.receipt_error IS NOT NULL)) = 0"
             " ORDER BY min(id)"
         )
         return [(r["sender_aci"], r["message_ts"]) for r in rows]
@@ -674,6 +693,26 @@ class Store:
                 "UPDATE jobs SET receipt_sent = 1, updated_at = ?"
                 " WHERE sender_aci = ? AND message_ts = ?",
                 (t, sender_aci, message_ts),
+            )
+
+    def mark_receipt_failed(
+        self, sender_aci: str, message_ts: int, error: str, *, now: int | None = None
+    ) -> None:
+        """signal-api refused the receipt for good: record why, stop retrying it.
+
+        ``receipt_sent`` stays 0: the receipt was not sent. The audit log gets
+        an entry so the admin sees it on the Activity page.
+        """
+        t = now_ms() if now is None else now
+        with self._tx() as db:
+            db.execute(
+                "UPDATE jobs SET receipt_error = ?, updated_at = ?"
+                " WHERE sender_aci = ? AND message_ts = ?",
+                (error, t, sender_aci, message_ts),
+            )
+            db.execute(
+                "INSERT INTO audit_log (at, actor, action, detail) VALUES (?, ?, ?, ?)",
+                (t, "uploader", "receipt_failed", f"{sender_aci}/{message_ts}: {error}"),
             )
 
     # -- orphaned attachments --------------------------------------------

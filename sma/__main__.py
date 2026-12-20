@@ -24,7 +24,9 @@ def health() -> int:
 
     async def check() -> list[str]:
         cfg = config.load()
-        store = Store(cfg.db_path)
+        if not cfg.db_path.exists():  # ``serve`` hasn't created it yet: nothing set up
+            return []
+        store = Store(cfg.db_path, read_only=True)  # never writes, migrates or sets pragmas
         signal = SignalClient(cfg.signal_api)
         try:
             async with asyncio.timeout(HEALTH_TIMEOUT_S):

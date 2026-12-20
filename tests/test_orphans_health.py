@@ -77,6 +77,19 @@ async def test_health(env: tuple[Store, FakeSignalApi, SignalClient]) -> None:
 
     fake.accounts = [{"number": "", "aci": "ffffffff-4e5f-6071-8293-a4b5c6d7e8f9"}]
     assert await problems(store, client, now=T0) == ["bot account is not registered in signal-api"]
-    fake.fail_status["/v1/accounts"] = 500
-    (p,) = await problems(store, client, now=T0)
-    assert "GET /v1/accounts failed" in p
+    fake.fail_status["/v1/accounts"] = 500  # answered, but no account list: not a failure
+    assert await problems(store, client, now=T0) == []
+
+
+async def test_health_signal_api_unreachable_is_not_a_failure(
+    env: tuple[Store, FakeSignalApi, SignalClient], caplog: pytest.LogCaptureFixture
+) -> None:
+    store, _, _ = env
+    store.set_setting(Setting.BOT_ACI, ACI)
+    down = SignalClient("http://127.0.0.1:1")
+    assert await problems(store, down, now=T0) == []
+    assert "GET /v1/accounts failed (not a failure)" in caplog.text
+    store.enqueue([job("p1")], now=T0)  # the pending-age rule still applies
+    (p,) = await problems(store, down, now=T0 + MAX_PENDING_AGE_MS + 60_000)
+    assert "oldest pending job" in p
+    await down.aclose()

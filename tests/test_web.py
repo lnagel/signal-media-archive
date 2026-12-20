@@ -17,9 +17,9 @@ from sma.signal_client import SignalClient
 from sma.store import GroupState, JobState, NewJob, Setting, Store
 from sma.uploader import Uploader
 from sma.web import create_app
-from sma.web.app import NEW_ALBUM, Web
+from sma.web.app import NEW_ALBUM, Web, _immich_url_error
 from sma.web.session import COOKIE
-from tests.fake_immich import KEY, FakeImmich, running_immich
+from tests.fake_immich import KEY, ME, OTHER, FakeImmich, running_immich
 from tests.fake_signal_api import FakeSignalApi, running_fake
 
 ACI = "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9"
@@ -122,7 +122,9 @@ async def fakes() -> AsyncIterator[tuple[FakeSignalApi, FakeImmich]]:
 
 @pytest.fixture
 async def h(tmp_path: Path, fakes: tuple[FakeSignalApi, FakeImmich]) -> AsyncIterator[Harness]:
-    harness = Harness(tmp_path, *fakes, insecure=False)
+    # The fake Immich speaks plain http://, which only SMA_INSECURE_HTTP accepts
+    # (I7). Secure mode is covered by test_secure_mode_flags_and_https_only_immich.
+    harness = Harness(tmp_path, *fakes, insecure=True)
     yield harness
     await harness.aclose()
 
@@ -240,7 +242,10 @@ async def test_csrf_rejected(admin: Harness) -> None:
     assert group.state is GroupState.NEEDS_REVIEW
 
 
-async def test_cookie_and_header_flags_secure(h: Harness) -> None:
+async def test_secure_mode_flags_and_https_only_immich(
+    tmp_path: Path, fakes: tuple[FakeSignalApi, FakeImmich]
+) -> None:
+    h = Harness(tmp_path, *fakes, insecure=False)
     r = await h.client.get("/setup")
     cookie = r.headers["set-cookie"].lower()
     assert cookie.startswith(f"{COOKIE}=")
@@ -248,6 +253,25 @@ async def test_cookie_and_header_flags_secure(h: Harness) -> None:
         assert flag in cookie
     assert r.headers["strict-transport-security"].startswith("max-age=")
     assert "frame-ancestors 'none'" in r.headers["content-security-policy"]
+
+    csrf = csrf_of(r.text)
+    assert h.immich.url.startswith("http://")
+    r = await h.client.post("/setup", data=h.setup_form(csrf))
+    assert r.status_code == 400
+    assert "must start with https://" in r.text
+    assert h.immich.requests == []  # rejected before any request
+    assert h.store.get_setting(Setting.IMMICH_URL) is None
+    await h.aclose()
+
+
+def test_immich_url_rule() -> None:
+    assert _immich_url_error("https://immich.example", False) == ""
+    assert _immich_url_error("HTTPS://immich.example/api", False) == ""
+    assert "https://" in _immich_url_error("http://immich.example", False)
+    assert _immich_url_error("http://immich.example", True) == ""
+    for bad in ("immich.example", "ftp://immich.example", "https://", "javascript:alert(1)"):
+        assert _immich_url_error(bad, True), bad
+        assert _immich_url_error(bad, False), bad
 
 
 async def test_cookie_and_header_flags_insecure(
@@ -334,8 +358,14 @@ async def test_change_immich_settings(admin: Harness) -> None:
     assert h.store.get_setting(Setting.IMMICH_KEY) == KEY  # failed test: not saved
     assert not h.service._settings_changed.is_set()
 
+    await h.post("/settings/immich", {"immich_url": "ftp://immich.example", "immich_key": ""})
+    assert h.store.get_setting(Setting.IMMICH_URL) == h.immich.url  # bad scheme: not saved
+    assert "must start with https:// or http://" in (await h.client.get("/status")).text
+
+    h.store.set_setting(Setting.IMMICH_USER_ID, "learned-for-the-old-url")
     new_url = h.immich.url + "/api"
     await h.post("/settings/immich", {"immich_url": new_url, "immich_key": ""})
+    assert h.store.get_setting(Setting.IMMICH_USER_ID) is None  # maybe another user now
     assert h.store.get_setting(Setting.IMMICH_URL) == new_url
     assert h.store.get_setting(Setting.IMMICH_KEY) == KEY  # blank keeps the key
     assert h.service._settings_changed.is_set()  # the service restarts its workers
@@ -383,6 +413,47 @@ async def test_approve_only_writable_albums(admin: Harness) -> None:
     group = h.store.group(GID)
     assert group is not None
     assert (group.state, group.album_id) == (GroupState.ACTIVE, mine)
+
+
+async def test_family_viewer_on_every_album(admin: Harness) -> None:
+    """SMA's own album shared with Alice as viewer, and Alice's albums: Alice is
+    in every album, so "me" comes from the album SMA created (stored once)."""
+    h = admin
+    alices = h.immich.add_album("Alice editable", role="editor")  # OTHER owns, ME edits
+    h.immich.add_album("Alice view only", role="viewer")
+    await h.post("/inbox/refresh", {}, page="/inbox")
+    page = (await h.client.get("/inbox")).text
+    assert "doesn't know its own Immich user yet" in page  # the fallback, said so
+    assert "Alice editable" in page
+    assert "Alice view only" not in page
+
+    await h.post("/groups/approve", {"group_id": GID, "album": NEW_ALBUM}, page="/inbox")
+    group = h.store.group(GID)
+    assert group is not None
+    assert group.album_id is not None
+    sma_album = group.album_id
+    assert h.store.get_setting(Setting.IMMICH_USER_ID) == ME  # owner of the created album
+    h.immich.albums[sma_album].users[OTHER] = "viewer"  # shared with Alice in Immich's UI
+
+    await h.post("/groups/leave", {"group_id": GID}, page="/groups")
+    assert h.signal.groups is not None
+    h.signal.groups[0]["member"] = True  # re-added
+    await h.post("/inbox/refresh", {}, page="/inbox")
+    page = (await h.client.get("/inbox")).text
+    assert "doesn't know its own Immich user" not in page
+    assert f'value="{sma_album}" selected' in page  # previous album preselected
+    assert "Alice editable" in page
+    assert "Alice view only" not in page
+    await h.post("/groups/approve", {"group_id": GID, "album": sma_album}, page="/inbox")
+    group = h.store.group(GID)
+    assert group is not None
+    assert (group.state, group.album_id) == (GroupState.ACTIVE, sma_album)
+    await h.post("/groups/album", {"group_id": GID, "album": alices}, page="/groups")
+    await h.post("/groups/album", {"group_id": GID, "album": sma_album}, page="/groups")
+    group = h.store.group(GID)
+    assert group is not None
+    assert group.album_id == sma_album
+    assert "Not done" not in (await h.client.get("/groups")).text
 
 
 async def test_readded_group_preselects_previous_album_and_invited_joins(admin: Harness) -> None:

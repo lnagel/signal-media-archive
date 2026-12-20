@@ -8,6 +8,7 @@
   <button>Refresh</button>
 </form>
 {% if albums_error %}<p class="flash error">Albums unavailable: {{ albums_error }}</p>{% endif %}
+{% if user_unknown %}<p><small>SMA doesn't know its own Immich user yet, so it lists only albums where every member may add photos. Approving or changing to a new album teaches it.</small></p>{% endif %}
 {% if not groups %}<p>No groups waiting for review.</p>{% else %}
 <table>
   <tr><th>Group</th><th>State</th><th>Members</th><th>First seen</th><th>Approve with album</th><th></th></tr>

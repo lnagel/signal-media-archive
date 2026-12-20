@@ -1,3 +1,4 @@
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -16,19 +17,47 @@ def test_health_before_setup_passes(tmp_path: Path, monkeypatch: pytest.MonkeyPa
     assert main(["health"]) == 0
 
 
-def test_health_fails_when_signal_api_is_unreachable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+def test_health_passes_when_signal_api_is_unreachable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("SMA_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("SMA_SIGNAL_API", "http://127.0.0.1:1")
     store = Store(tmp_path / "sma.sqlite3")
     store.set_setting(Setting.BOT_ACI, "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9")
     store.close()
-    assert main(["health"]) == 1
-    assert "unhealthy:" in capsys.readouterr().err
+    assert main(["health"]) == 0
 
 
-def test_health_fails_when_db_cannot_open(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    (tmp_path / "file").write_text("")
-    monkeypatch.setenv("SMA_DATA_DIR", str(tmp_path / "file" / "sub"))
+def test_health_opens_the_database_read_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SMA_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("SMA_SIGNAL_API", "http://127.0.0.1:1")
+    path = tmp_path / "sma.sqlite3"
+    con = sqlite3.connect(path)  # an older schema, rollback journal: health must not touch it
+    con.executescript(
+        "CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);"
+        "CREATE TABLE jobs (state TEXT, created_at INTEGER);"
+        "INSERT INTO settings VALUES ('bot_aci', '0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9');"
+    )
+    con.close()
+    before = path.read_bytes()
+    assert main(["health"]) == 0
+    assert path.read_bytes() == before  # not migrated, no WAL switch
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["sma.sqlite3"]
+
+
+def test_health_before_first_serve_creates_nothing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("SMA_DATA_DIR", str(tmp_path / "data"))
+    assert main(["health"]) == 0
+    assert not (tmp_path / "data").exists()
+
+
+def test_health_fails_when_db_cannot_be_read(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "sma.sqlite3").write_bytes(b"not a database" * 100)
+    monkeypatch.setenv("SMA_DATA_DIR", str(tmp_path))
     assert main(["health"]) == 1

@@ -16,7 +16,13 @@ from pathlib import Path
 
 import pytest
 
-from sma.immich_client import CheckAction, ImmichClient, writable_albums
+from sma.immich_client import (
+    CheckAction,
+    ImmichClient,
+    key_user_id,
+    owner_id,
+    writable_albums,
+)
 from sma.signal_client import SignalClient
 from sma.store import GroupState, JobState, NewJob, ObservedGroup, Store
 from sma.uploader import Uploader
@@ -50,11 +56,15 @@ async def immich() -> AsyncIterator[ImmichClient]:
 
 async def test_integration_upload_album_and_duplicate(immich: ImmichClient, tmp_path: Path) -> None:
     album = await immich.create_album(f"sma-it {uuid.uuid4().hex[:8]}")
+    me = owner_id(album)  # v4: no ownerId; the creator is the "owner" in albumUsers
+    assert me is not None
+    assert album.users == {me: "owner"}
     albums = await immich.albums()
-    writable = writable_albums(albums)
+    assert all(me in a.users for a in albums)  # GET /albums: only albums "me" is in
+    assert key_user_id(albums, me) == me
+    writable = writable_albums(albums, me)
     assert album.id in {a.id for a in writable}
-    for a in writable:
-        assert {"owner", "editor"} & set(a.users.values())
+    assert all(a.users[me] in ("owner", "editor") for a in writable)
 
     data = unique_jpeg()
     store = Store(tmp_path / "sma.sqlite3")

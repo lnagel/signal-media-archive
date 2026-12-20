@@ -86,19 +86,43 @@ def _album(a: dict[str, Any]) -> Album:
     )
 
 
-def writable_albums(albums: list[Album]) -> list[Album]:
-    """Albums the key's user may add assets to (owner or editor), for the album picker.
+def owner_id(album: Album) -> str | None:
+    """The album's owner. Immich v4 has no ``ownerId``; the owner is in ``albumUsers``."""
+    return next((u for u, role in album.users.items() if role == "owner"), None)
 
-    ``GET /albums`` has no "me" field, but it returns only albums the key's
-    user owns or is shared into, so that user is in every album's
-    ``albumUsers``. If several users are in every album, which one is "me" is
-    ambiguous; then an album qualifies only if *all* of them are owner or
-    editor there. That never offers an album the key can't write to.
+
+def key_user_id(albums: list[Album], known: str | None) -> str | None:
+    """The id of the Immich user the API key belongs to, or None if not yet known.
+
+    Immich v4's ``GET /albums`` has no "me" field (and ignores ``?shared=``), but
+    it returns only albums the key's user owns or is shared into, so that user
+    is in every album's ``albumUsers``. ``known`` (learned before, e.g. as the
+    owner of an album SMA created) is kept while it is still in every album.
+    Otherwise the user is known only if exactly one user is in every album,
+    e.g. once any album has signal-archive as its only member.
     """
     if not albums:
+        return known
+    common = set(albums[0].users).intersection(*(a.users for a in albums[1:]))
+    if known is not None and known in common:
+        return known
+    return next(iter(common)) if len(common) == 1 else None
+
+
+def writable_albums(albums: list[Album], me: str | None) -> list[Album]:
+    """Albums the key's user ``me`` may add assets to (owner or editor), for the picker.
+
+    With ``me`` unknown (see ``key_user_id``) the safe fallback applies: an
+    album qualifies only if *every* user in all albums is owner or editor
+    there. That never offers an album the key can't write to, but it may hide
+    some until SMA learns its user id (the first "create new album" does that).
+    """
+    if me is not None:
+        return [a for a in albums if a.users.get(me) in WRITABLE_ROLES]
+    if not albums:
         return []
-    me = set(albums[0].users).intersection(*(a.users for a in albums[1:]))
-    return [a for a in albums if me and all(a.users[u] in WRITABLE_ROLES for u in me)]
+    common = set(albums[0].users).intersection(*(a.users for a in albums[1:]))
+    return [a for a in albums if common and all(a.users[u] in WRITABLE_ROLES for u in common)]
 
 
 def _base_url(url: str) -> str:

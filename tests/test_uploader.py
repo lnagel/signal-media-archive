@@ -312,6 +312,51 @@ async def test_receipt_failure_is_retried(h: Harness) -> None:
     assert h.store.messages_needing_receipt() == []
 
 
+async def test_owed_receipt_waits_for_a_wake_not_a_timer(h: Harness) -> None:
+    h.signal.fail_status[f"/v1/receipts/{ACI}"] = 503
+    h.enqueue("p1")
+    task = asyncio.create_task(h.uploader.run())
+    h.uploader.wake()
+    async with asyncio.timeout(5):
+        while not h.signal.receipts:  # noqa: ASYNC110 - state of code under test
+            await asyncio.sleep(0.01)
+    assert h.uploader._sleep_s() is None  # idle: nothing but a wake-up ends the wait
+    h.signal.fail_status.clear()
+    await asyncio.sleep(0.1)
+    assert h.signal.receipts == [(SENDER, TS)]  # no timer-driven retry
+    assert not h.job("p1").receipt_sent
+    h.uploader.wake()  # new work arrives
+    async with asyncio.timeout(5):
+        while not h.job("p1").receipt_sent:  # noqa: ASYNC110 - state of code under test
+            await asyncio.sleep(0.01)
+    assert h.signal.receipts == [(SENDER, TS), (SENDER, TS)]
+    h.uploader.stop()
+    await asyncio.wait_for(task, 2)
+
+
+async def test_refused_receipt_is_recorded_and_not_retried(h: Harness) -> None:
+    h.signal.fail_status[f"/v1/receipts/{ACI}"] = 400
+    h.enqueue("p1")
+    j = await h.process("p1")
+    assert j.state is JobState.DONE
+    assert (j.receipt_sent, j.receipt_error) == (False, f"HTTP 400 from POST /v1/receipts/{ACI}")
+    assert h.store.audit_log()[0].action == "receipt_failed"
+    assert h.store.messages_needing_receipt() == []
+    h.signal.fail_status.clear()
+    await h.uploader.send_owed_receipts()  # e.g. after a restart
+    assert h.signal.receipts == [(SENDER, TS)]  # the one refused attempt only
+
+
+async def test_owed_receipts_stop_at_first_transient_failure(h: Harness) -> None:
+    for i, ts in enumerate((TS, TS + 1)):
+        (job,) = h.enqueue(f"p{i}", ts=ts)
+        h.store.mark_done(job.id, None)
+    h.signal.fail_status[f"/v1/receipts/{ACI}"] = 500
+    await h.uploader.send_owed_receipts()
+    assert h.signal.receipts == [(SENDER, TS)]  # signal-api is down: don't hammer it
+    assert h.store.messages_needing_receipt() == [(SENDER, TS), (SENDER, TS + 1)]
+
+
 async def test_run_loop_wakes_processes_and_stops(h: Harness) -> None:
     task = asyncio.create_task(h.uploader.run())
     await asyncio.sleep(0.05)

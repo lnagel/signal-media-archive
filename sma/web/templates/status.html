@@ -31,10 +31,9 @@
   <label>Username <input name="username" required value="{{ username }}" placeholder="name.42"></label>
   <button>Claim username</button>
 </form>
-<p>Invite link:
-  {% if username_link %}<a href="{{ username_link }}"><code>{{ username_link }}</code></a>
+<p>Invite link (copy and share it):
+  {% if username_link %}<code class="copyable">{{ username_link }}</code>
   {% else %}none yet (claim the username){% endif %}</p>
-<div class="qr-placeholder">QR code not available in this version; share the link above.</div>
 
 <h2>Immich connection</h2>
 <form method="post" action="/settings/immich" class="row">
