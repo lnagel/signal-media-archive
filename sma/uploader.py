@@ -2,13 +2,17 @@
 
 Per job (spec "Uploader"; every step is idempotent, I3):
 
-1. ``GET /v1/attachments/{id}``; 404 means a previous run finished: ``done``.
+1. ``GET /v1/attachments/{id}``. A 404 means a previous run finished only if
+   that run recorded the album add (``album_added_at``): then ``done``.
+   Otherwise the media never reached the album (trashed job retried,
+   attachment lost): ``failed``, and so no read receipt (I6, I10).
 2. SHA-1, ``bulk-upload-check``: accept -> upload; duplicate -> reuse the
    asset; trashed -> ``trashed``, delete the attachment (I6).
 3. ``POST /api/assets``.
 4. ``PUT /api/albums/{album}/assets``; "duplicate" is success; 400 -> ``held``
    (attachment kept, group flagged "album unavailable").
-5. ``DELETE /v1/attachments/{id}`` (only now, I4), then ``done``.
+5. Record the album add, then ``DELETE /v1/attachments/{id}`` (only now, I4),
+   then ``done``.
 6. When every job of the message is ``done``: read receipt, ``receipt_sent``.
 
 Transient errors (network, 5xx, 401/403/408/429) back off via the store; other
@@ -37,6 +41,7 @@ from sma.store import Job, Store, now_ms
 log = logging.getLogger(__name__)
 
 RECEIPT_RETRY_S = 60.0
+ATTACHMENT_GONE = "attachment no longer available in signal-api"
 TRANSIENT_STATUS = frozenset({401, 403, 408, 429})
 
 
@@ -112,7 +117,12 @@ class Uploader:
 
     async def _steps(self, job: Job) -> None:
         data = await self._signal.get_attachment(job.attachment_id)
-        if data is None:  # a previous run already deleted it after the album add
+        if data is None:
+            if job.album_added_at is None:  # never reached the album: not a success
+                self._store.mark_failed(job.id, ATTACHMENT_GONE)
+                log.warning("job %d failed: %s", job.id, ATTACHMENT_GONE)
+                return
+            # a previous run added it to the album and then deleted the attachment
             self._store.mark_done(job.id, job.asset_id)
             await self._receipt(job)
             return
@@ -139,6 +149,7 @@ class Uploader:
             self._store.mark_held(job.id, f"album unavailable: {e}", asset_id=asset_id)
             return
 
+        self._store.mark_album_added(job.id, asset_id)  # before the DELETE: see step 1
         await self._signal.delete_attachment(job.attachment_id)
         self._store.mark_done(job.id, asset_id)
         log.info("job %d done: asset %s in album %s", job.id, asset_id, job.album_id)

@@ -93,6 +93,35 @@ def test_schema_wal_and_reopen(tmp_path: Path) -> None:
     con.close()
 
 
+def test_migrates_v2_database_keeping_jobs(tmp_path: Path) -> None:
+    path = tmp_path / "sma.sqlite3"
+    con = sqlite3.connect(path, isolation_level=None)
+    for sql in store_mod._MIGRATIONS[:2]:
+        con.executescript(sql)
+    con.execute("PRAGMA user_version = 2")
+    con.execute(
+        "INSERT INTO groups (id, internal_id, state, first_seen_at, updated_at)"
+        " VALUES (?, 'YWJj', 'active', 1, 1)",
+        (GID,),
+    )
+    con.execute(
+        "INSERT INTO jobs (attachment_id, group_id, album_id, sender_aci, message_ts,"
+        " content_type, next_attempt_at, created_at, updated_at)"
+        " VALUES ('a', ?, 'album-1', ?, 1, 'image/jpeg', 1, 1, 1)",
+        (GID, SENDER),
+    )
+    con.close()
+    s = Store(path)
+    assert s.schema_version() == SCHEMA_VERSION == 3
+    (job,) = s.jobs([JobState.PENDING])
+    assert job.album_added_at is None
+    s.mark_album_added(job.id, "asset-1", now=5)
+    j = s.job(job.id)
+    assert j is not None
+    assert (j.asset_id, j.album_added_at, j.state) == ("asset-1", 5, JobState.PENDING)
+    s.close()
+
+
 def test_newer_schema_refused(tmp_path: Path) -> None:
     path = tmp_path / "sma.sqlite3"
     Store(path).close()

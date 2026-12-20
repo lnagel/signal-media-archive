@@ -8,7 +8,7 @@ import pytest
 from sma.immich_client import ImmichClient
 from sma.signal_client import SignalClient
 from sma.store import GroupState, Job, JobState, NewJob, ObservedGroup, Store
-from sma.uploader import Uploader
+from sma.uploader import ATTACHMENT_GONE, Uploader
 from tests.fake_immich import KEY, FakeImmich, running_immich
 from tests.fake_signal_api import FakeSignalApi, running_fake
 
@@ -87,14 +87,43 @@ async def test_multi_photo_message_receipt_only_when_all_done(h: Harness) -> Non
     assert h.signal.calls("POST", "/v1/receipts/") == [f"/v1/receipts/{ACI}"]
 
 
-async def test_404_means_already_finished(h: Harness) -> None:
-    h.enqueue("p1")
+async def test_404_after_recorded_album_add_means_already_finished(h: Harness) -> None:
+    (job,) = h.enqueue("p1")
+    h.store.mark_album_added(job.id, "asset-1")  # a previous run got this far
     assert h.signal.blobs is not None
-    h.signal.blobs.clear()
+    h.signal.blobs.clear()  # ... and deleted the attachment, then died
     j = await h.process("p1")
     assert j.state is JobState.DONE
+    assert j.asset_id == "asset-1"
     assert h.immich.requests == []
     assert h.signal.receipts == [(SENDER, TS)]
+
+
+async def test_fresh_job_with_missing_attachment_fails_without_receipt(h: Harness) -> None:
+    h.enqueue("p1")
+    assert h.signal.blobs is not None
+    h.signal.blobs.clear()  # lost before the first run (e.g. deleted as an orphan)
+    j = await h.process("p1")
+    assert j.state is JobState.FAILED
+    assert j.last_error == ATTACHMENT_GONE
+    assert h.immich.requests == []
+    assert h.signal.receipts == []
+    assert h.store.messages_needing_receipt() == []
+
+
+async def test_trashed_job_retried_after_delete_fails_without_receipt(h: Harness) -> None:
+    h.immich.add_asset(b"trashed bytes", trashed=True)
+    h.enqueue("p1", data=b"trashed bytes")
+    j = await h.process("p1")
+    assert j.state is JobState.TRASHED
+    assert "p1" not in (h.signal.blobs or {})  # deleted with the trashed verdict
+    h.store.retry_job(j.id)  # admin Retry on the Activity page
+    j = await h.process("p1")
+    assert j.state is JobState.FAILED
+    assert j.last_error == ATTACHMENT_GONE
+    assert h.album_assets() == []
+    assert h.signal.receipts == []
+    assert h.store.messages_needing_receipt() == []
 
 
 async def test_duplicate_reuses_the_asset(h: Harness) -> None:
@@ -234,6 +263,27 @@ async def test_replay_after_crash_between_album_add_and_delete(h: Harness) -> No
     j = await h.process("p1")
     assert j.state is JobState.DONE
     assert len(h.immich.assets) == 1
+    assert h.album_assets() == [j.asset_id]
+    assert h.signal.receipts == [(SENDER, TS)]
+
+
+async def test_replay_after_crash_after_delete_before_done(h: Harness) -> None:
+    """Album add recorded, DELETE went through, the process died before ``done``."""
+    h.enqueue("p1")
+    original = h.signal_client.delete_attachment
+
+    async def delete_then_die(attachment_id: str) -> None:
+        await original(attachment_id)
+        raise httpx2.ConnectError("killed")
+
+    h.signal_client.delete_attachment = delete_then_die  # type: ignore[method-assign]
+    j = await h.process("p1")
+    assert j.state is JobState.PENDING
+    assert j.album_added_at is not None
+    assert "p1" not in (h.signal.blobs or {})
+    h.signal_client.delete_attachment = original  # type: ignore[method-assign]
+    j = await h.process("p1")  # rerun: 404, but the album add is on record
+    assert j.state is JobState.DONE
     assert h.album_assets() == [j.asset_id]
     assert h.signal.receipts == [(SENDER, TS)]
 

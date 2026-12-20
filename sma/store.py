@@ -152,6 +152,9 @@ class Job:
     next_attempt_at: int
     last_error: str | None
     asset_id: str | None
+    # Set once the album add succeeded (before the attachment DELETE, I4). Only
+    # then does a 404 on the attachment mean "a previous run finished".
+    album_added_at: int | None
     receipt_sent: bool
     created_at: int
     updated_at: int
@@ -243,8 +246,15 @@ CREATE TABLE orphans (
 );
 """
 
+# The album add succeeded (set before the attachment DELETE). Jobs from before
+# this column existed: a pending job's attachment is still there (deleted only
+# after the album add and directly followed by ``done``), so NULL is safe.
+_SCHEMA_V3 = """
+ALTER TABLE jobs ADD COLUMN album_added_at INTEGER;
+"""
+
 # Index i upgrades user_version i -> i + 1; SCHEMA_VERSION == len(_MIGRATIONS).
-_MIGRATIONS: list[str] = [_SCHEMA_V1, _SCHEMA_V2]
+_MIGRATIONS: list[str] = [_SCHEMA_V1, _SCHEMA_V2, _SCHEMA_V3]
 SCHEMA_VERSION = len(_MIGRATIONS)
 
 
@@ -277,6 +287,7 @@ def _job(row: sqlite3.Row) -> Job:
         next_attempt_at=row["next_attempt_at"],
         last_error=row["last_error"],
         asset_id=row["asset_id"],
+        album_added_at=row["album_added_at"],
         receipt_sent=bool(row["receipt_sent"]),
         created_at=row["created_at"],
         updated_at=row["updated_at"],
@@ -539,8 +550,22 @@ class Store:
         if cur.rowcount == 0:
             raise KeyError(job_id)
 
+    def mark_album_added(self, job_id: int, asset_id: str, *, now: int | None = None) -> None:
+        """The album add succeeded. Committed before the attachment DELETE (I4)."""
+        t = now_ms() if now is None else now
+        with self._tx() as db:
+            cur = db.execute(
+                "UPDATE jobs SET asset_id = ?, album_added_at = ?, updated_at = ? WHERE id = ?",
+                (asset_id, t, t, job_id),
+            )
+            if cur.rowcount == 0:
+                raise KeyError(job_id)
+
     def mark_done(self, job_id: int, asset_id: str | None, *, now: int | None = None) -> None:
-        """Album add succeeded and the attachment is deleted (or was already gone)."""
+        """Album add succeeded and the attachment is deleted (or was already gone).
+
+        The caller has recorded the album add first (``mark_album_added``).
+        """
         t = now_ms() if now is None else now
         with self._tx() as db:
             self._finish(db, job_id, JobState.DONE, t, asset_id=asset_id)
