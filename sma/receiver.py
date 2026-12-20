@@ -114,7 +114,9 @@ class Receiver:
             self._wake_uploader()
 
         for attachment_id in decision.drop:
-            if self._store.has_job(attachment_id):  # replayed envelope; the job owns it
+            # Replayed envelope, or a reused attachment id (re-sent or forwarded
+            # media): an unfinished job still needs the stored file.
+            if self._store.has_unfinished_job(attachment_id):
                 continue
             try:
                 await self._signal.delete_attachment(attachment_id)

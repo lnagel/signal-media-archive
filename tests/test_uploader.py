@@ -376,3 +376,89 @@ async def test_run_sends_owed_receipts_at_startup(h: Harness) -> None:
     h.uploader.stop()
     await asyncio.wait_for(h.uploader.run(), 2)
     assert h.signal.receipts == [(SENDER, TS)]
+
+
+# -- reused attachment ids (Signal re-sends and forwards media under the same id) --
+
+OTHER_SENDER = "99999999-8888-7777-6666-555555555555"
+GID2 = "group.ZGVm"
+
+
+def gif_jobs(h: Harness, *messages: tuple[str, str, str, int]) -> list[Job]:
+    """One job per (group, album, sender, ts) message, all for attachment "gif"."""
+    assert h.signal.blobs is not None
+    h.signal.blobs["gif"] = b"GIF video bytes"
+    for group, album, sender, ts in messages:
+        h.store.enqueue([NewJob("gif", group, album, sender, ts, "video/mp4")])
+    return sorted(h.store.jobs(list(JobState)), key=lambda j: j.id)
+
+
+async def process_id(h: Harness, job_id: int) -> Job:
+    job = h.store.job(job_id)
+    assert job is not None
+    await h.uploader.process(job)
+    after = h.store.job(job_id)
+    assert after is not None
+    return after
+
+
+async def test_forwarded_to_second_group_one_upload_both_albums(h: Harness) -> None:
+    album2 = h.immich.add_album("Cousins")
+    h.store.sync_groups([ObservedGroup(GID2, "ZGVm", "Cousins", 2, True)])
+    h.store.transition_group(GID2, GroupState.ACTIVE, album_id=album2)
+    a, b = gif_jobs(h, (GID, h.album, SENDER, TS), (GID2, album2, OTHER_SENDER, TS + 5000))
+
+    a = await process_id(h, a.id)
+    assert a.state is JobState.DONE
+    assert h.signal.blobs == {"gif": b"GIF video bytes"}  # b still needs it
+    assert h.signal.receipts == [(SENDER, TS)]
+
+    b = await process_id(h, b.id)
+    assert b.state is JobState.DONE
+    assert b.asset_id == a.asset_id
+    assert len(h.immich.uploads) == 1
+    assert h.album_assets() == [a.asset_id]
+    assert h.immich.albums[album2].assets == [a.asset_id]
+    assert h.signal.receipts == [(SENDER, TS), (OTHER_SENDER, TS + 5000)]
+    assert h.signal.blobs == {}  # deleted after the last job
+    assert h.store.messages_needing_receipt() == []
+
+
+async def test_resent_in_same_group_no_new_asset_second_receipt(h: Harness) -> None:
+    a, b = gif_jobs(h, (GID, h.album, SENDER, TS), (GID, h.album, SENDER, TS + 1000))
+    a = await process_id(h, a.id)
+    b = await process_id(h, b.id)
+    assert (a.state, b.state) == (JobState.DONE, JobState.DONE)
+    assert a.asset_id == b.asset_id
+    assert len(h.immich.uploads) == 1
+    assert h.album_assets() == [a.asset_id]  # the album add "duplicate" is success
+    assert h.signal.receipts == [(SENDER, TS), (SENDER, TS + 1000)]
+    assert h.signal.blobs == {}
+
+
+async def test_shared_attachment_kept_while_a_job_is_held(h: Harness) -> None:
+    gone = "00000000-0000-0000-0000-00000000dead"
+    a, b = gif_jobs(h, (GID, gone, SENDER, TS), (GID, h.album, SENDER, TS + 1000))
+    a = await process_id(h, a.id)
+    assert a.state is JobState.HELD
+    b = await process_id(h, b.id)
+    assert b.state is JobState.DONE
+    assert h.signal.blobs == {"gif": b"GIF video bytes"}  # the held job still needs it
+
+    h.store.retry_job(a.id)  # remapped to the group's album, then Retry
+    a = await process_id(h, a.id)
+    assert a.state is JobState.DONE
+    assert h.signal.blobs == {}
+    assert h.signal.receipts == [(SENDER, TS + 1000), (SENDER, TS)]
+
+
+async def test_trashed_with_second_pending_job_keeps_the_file(h: Harness) -> None:
+    h.immich.add_asset(b"GIF video bytes", trashed=True)
+    a, b = gif_jobs(h, (GID, h.album, SENDER, TS), (GID, h.album, SENDER, TS + 1000))
+    a = await process_id(h, a.id)
+    assert a.state is JobState.TRASHED
+    assert h.signal.blobs == {"gif": b"GIF video bytes"}
+    b = await process_id(h, b.id)
+    assert b.state is JobState.TRASHED
+    assert h.signal.blobs == {}
+    assert h.signal.receipts == []

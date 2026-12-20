@@ -23,6 +23,7 @@ from sma.store import (
 
 GID = "group.YWJj"
 SENDER = "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9"
+OTHER = "99999999-8888-7777-6666-555555555555"
 
 
 @pytest.fixture
@@ -93,9 +94,62 @@ def test_schema_wal_and_reopen(tmp_path: Path) -> None:
     con.close()
 
 
-def test_schema_is_version_1(tmp_path: Path) -> None:
+def test_schema_is_version_2(tmp_path: Path) -> None:
     s = Store(tmp_path / "sma.sqlite3")
-    assert s.schema_version() == SCHEMA_VERSION == 1
+    assert s.schema_version() == SCHEMA_VERSION == 2
+    s.close()
+
+
+def test_migration_v1_to_v2_keeps_jobs_and_rekeys_them(tmp_path: Path) -> None:
+    path = tmp_path / "sma.sqlite3"
+    con = sqlite3.connect(path)
+    con.executescript(store_mod._SCHEMA_V1)
+    con.execute("PRAGMA user_version = 1")
+    con.execute(
+        "INSERT INTO groups (id, internal_id, state, album_id, first_seen_at, updated_at)"
+        " VALUES (?, 'YWJj', 'active', 'album-1', 1, 1)",
+        (GID,),
+    )
+    con.executemany(
+        "INSERT INTO jobs (id, attachment_id, group_id, album_id, sender_aci, message_ts,"
+        " content_type, state, attempts, next_attempt_at, last_error, asset_id,"
+        " album_added_at, receipt_sent, receipt_error, created_at, updated_at)"
+        " VALUES (?, ?, ?, 'album-1', ?, ?, 'video/mp4', ?, ?, 5, ?, ?, ?, ?, NULL, 3, 4)",
+        [
+            (7, "gif", GID, SENDER, 1000, "done", 0, None, "asset-1", 9, 1),
+            (9, "p1", GID, SENDER, 2000, "pending", 2, "immich down", None, None, 0),
+        ],
+    )
+    con.commit()
+    con.close()
+
+    s = Store(path)
+    assert s.schema_version() == 2
+    gif, p1 = sorted(s.jobs(list(JobState)), key=lambda j: j.id)
+    assert (gif.id, gif.attachment_id, gif.state, gif.asset_id, gif.album_added_at) == (
+        7,
+        "gif",
+        JobState.DONE,
+        "asset-1",
+        9,
+    )
+    assert gif.receipt_sent
+    assert (p1.id, p1.state, p1.attempts, p1.last_error, p1.next_attempt_at) == (
+        9,
+        JobState.PENDING,
+        2,
+        "immich down",
+        5,
+    )
+    # the same attachment in a new message now gets its own job; a replay doesn't
+    assert s.enqueue([new_job("gif", ts=3000)], now=10) == 1
+    assert s.enqueue([new_job("gif", ts=1000)], now=10) == 0
+    nxt = s.next_pending_job(now=10)
+    assert nxt is not None
+    assert nxt.id == 9  # ids kept, oldest first
+    indexes = {r[0] for r in s._db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    assert {"jobs_pending", "jobs_message"} <= indexes
+    assert s._db.execute("PRAGMA foreign_key_check").fetchall() == []
     s.close()
 
 
@@ -238,6 +292,30 @@ def test_enqueue_is_idempotent(store: Store) -> None:
     assert store.enqueue([new_job("a"), new_job("b")], now=100) == 2
     assert store.enqueue([new_job("a"), new_job("b"), new_job("c")], now=200) == 1
     assert store.attachment_ids() == {"a", "b", "c"}
+
+
+def test_reused_attachment_id_is_a_new_job_per_message(store: Store) -> None:
+    active_group(store)
+    assert store.enqueue([new_job("gif", ts=1000)], now=100) == 1
+    assert store.enqueue([new_job("gif", ts=2000)], now=101) == 1  # re-sent later
+    assert store.enqueue([new_job("gif", ts=1000, sender=OTHER)], now=102) == 1  # forwarded
+    assert store.enqueue([new_job("gif", ts=2000)], now=103) == 0  # replay
+    assert len(store.jobs([JobState.PENDING])) == 3
+
+
+def test_has_unfinished_job(store: Store) -> None:
+    active_group(store)
+    store.enqueue([new_job("gif", ts=1000), new_job("gif", ts=2000)], now=100)
+    first, second = sorted(store.jobs([JobState.PENDING]), key=lambda j: j.id)
+    assert store.has_unfinished_job("gif")
+    assert store.has_unfinished_job("gif", except_job=first.id)
+    assert not store.has_unfinished_job("other")
+    store.mark_held(second.id, "album gone", now=101)
+    assert store.has_unfinished_job("gif", except_job=first.id)  # held keeps it
+    store.mark_failed(second.id, "boom", now=102)
+    assert not store.has_unfinished_job("gif", except_job=first.id)
+    store.mark_done(first.id, "asset-1", now=103)
+    assert not store.has_unfinished_job("gif")  # done and failed jobs don't need it
 
 
 def test_next_pending_oldest_first_and_backoff(store: Store) -> None:

@@ -6,7 +6,7 @@ import pytest
 from sma import orphans
 from sma.health import MAX_PENDING_AGE_MS, problems
 from sma.signal_client import SignalClient
-from sma.store import NewJob, ObservedGroup, Orphan, Setting, Store
+from sma.store import JobState, NewJob, ObservedGroup, Orphan, Setting, Store
 from tests.fake_signal_api import FakeSignalApi, running_fake
 
 ACI = "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9"
@@ -42,6 +42,24 @@ def test_observe_orphans_tracks_first_seen(tmp_path: Path) -> None:
     assert store.observe_orphans(["o1", "o2"], now=T0 + 9) == [Orphan("o1", T0)]
     assert store.observe_orphans([], now=T0 + 9) == []  # gone from signal-api
     store.close()
+
+
+async def test_attachment_of_finished_jobs_only_is_an_orphan(
+    env: tuple[Store, FakeSignalApi, SignalClient],
+) -> None:
+    store, fake, client = env
+    fake.blobs = {"gif": b"x"}
+    store.enqueue([job("gif"), NewJob("gif", "group.YQ", "alb", "s", 2, "video/mp4")])
+    first, second = sorted(store.jobs(list(JobState)), key=lambda j: j.id)
+    store.mark_done(first.id, "asset-1")
+    store.mark_held(second.id, "album gone")
+    assert await orphans.list_orphans(client, store) == []  # the held job needs it
+    assert not await orphans.delete_orphan(client, store, "gif")
+
+    store.mark_failed(second.id, "boom")  # now only done/failed jobs reference it
+    assert [o.attachment_id for o in await orphans.list_orphans(client, store)] == ["gif"]
+    assert await orphans.delete_orphan(client, store, "gif")
+    assert fake.blobs == {}
 
 
 async def test_list_cleanup_and_delete(env: tuple[Store, FakeSignalApi, SignalClient]) -> None:

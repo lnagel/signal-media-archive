@@ -1,10 +1,12 @@
-"""Orphaned attachments: stored in signal-api but referenced by no job.
+"""Orphaned attachments: stored in signal-api but needed by no unfinished job.
 
+An attachment is an orphan iff no ``pending`` or ``held`` job references it.
 They come from a hard kill between signal-api storing an attachment and the
-receiver's commit (or a failed drop delete). They're listed on the Activity
-page, deletable there, and deleted at startup once older than 7 days. They are
-never uploaded. signal-api gives no timestamps, so the age counts from when SMA
-first saw the orphan (``orphans`` table).
+receiver's commit, a failed delete, or a reused attachment id (Signal re-sends
+and forwards media under the same id) whose jobs are all finished. They're
+listed on the Activity page, deletable there, and deleted at startup once older
+than 7 days. They are never uploaded. signal-api gives no timestamps, so the
+age counts from when SMA first saw the orphan (``orphans`` table).
 """
 
 import logging
@@ -18,13 +20,13 @@ MAX_AGE_MS = 7 * 24 * 3600 * 1000
 
 
 async def list_orphans(signal: SignalClient, store: Store) -> list[Orphan]:
-    """``GET /v1/attachments`` minus every job's attachment, oldest first."""
+    """``GET /v1/attachments`` minus every unfinished job's attachment, oldest first."""
     return store.observe_orphans(await signal.attachments())
 
 
 async def delete_orphan(signal: SignalClient, store: Store, attachment_id: str) -> bool:
-    """Admin delete. Refuses (returns False) if a job references it by now."""
-    if store.has_job(attachment_id):
+    """Admin delete. Refuses (returns False) if an unfinished job references it by now."""
+    if store.has_unfinished_job(attachment_id):
         return False
     await signal.delete_attachment(attachment_id)
     store.forget_orphan(attachment_id)

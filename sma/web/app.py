@@ -634,7 +634,7 @@ def _activity_routes(app: FastAPI) -> None:
 
         async def run() -> None:
             if not await delete_orphan(web.service.signal, web.service.store, attachment_id):
-                raise ValueError(f"{attachment_id} belongs to a job now")
+                raise ValueError(f"{attachment_id} is needed by a job now")
             web.service.store.audit(ACTOR, "delete_orphan", attachment_id)
 
         return await _act(request, "/activity", "Orphaned attachment deleted.", run)

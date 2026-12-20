@@ -12,7 +12,11 @@ Per job (spec "Uploader"; every step is idempotent, I3):
 4. ``PUT /api/albums/{album}/assets``; "duplicate" is success; 400 -> ``held``
    (attachment kept, group flagged "album unavailable").
 5. Record the album add, then ``DELETE /v1/attachments/{id}`` (only now, I4),
-   then ``done``.
+   then ``done``. Signal reuses attachment ids for re-sent and forwarded media,
+   so several jobs (messages) can share one stored attachment: it is deleted
+   only when no other ``pending`` or ``held`` job still needs it, here and on
+   the trashed path. The last of them deletes it; the others find a duplicate
+   in step 2 and link the same asset.
 6. When every job of the message is ``done``: read receipt, ``receipt_sent``.
 
 Transient errors (network, 5xx, 401/403/408/429) back off via the store; other
@@ -139,7 +143,7 @@ class Uploader:
             self._store.mark_trashed(job.id)  # first: a crash must never turn this into done
             log.info("job %d: earlier copy is in Immich trash", job.id)
             try:
-                await self._signal.delete_attachment(job.attachment_id)
+                await self._release_attachment(job)
             except Exception as e:
                 log.warning("job %d: deleting attachment failed: %s", job.id, describe_error(e))
             return
@@ -157,10 +161,17 @@ class Uploader:
             return
 
         self._store.mark_album_added(job.id, asset_id)  # before the DELETE: see step 1
-        await self._signal.delete_attachment(job.attachment_id)
+        await self._release_attachment(job)
         self._store.mark_done(job.id, asset_id)
         log.info("job %d done: asset %s in album %s", job.id, asset_id, job.album_id)
         await self._receipt(job)
+
+    async def _release_attachment(self, job: Job) -> None:
+        """Delete the job's attachment unless another unfinished job still needs it."""
+        if self._store.has_unfinished_job(job.attachment_id, except_job=job.id):
+            log.info("job %d: attachment kept for another job", job.id)
+            return
+        await self._signal.delete_attachment(job.attachment_id)
 
     async def _receipt(self, job: Job) -> None:
         if self._store.message_needs_receipt(job.sender_aci, job.message_ts):

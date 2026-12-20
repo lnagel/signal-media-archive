@@ -159,6 +159,27 @@ async def test_replay_is_idempotent_and_never_deletes_a_jobs_attachment(h: Harne
     assert h.jobs() == ["p1"]
 
 
+async def test_reused_attachment_id_is_a_new_message(h: Harness) -> None:
+    h.start()
+    h.fake.send(frame(att("gif", "video/mp4")))
+    h.fake.send(frame(att("gif", "video/mp4")))  # replay of the same envelope
+    h.fake.send(frame(att("gif", "video/mp4"), timestamp=TS + 1000))  # re-sent
+    await until(lambda: len(h.store.jobs([JobState.PENDING])) == 2)
+    assert sorted(j.message_ts for j in h.store.jobs([JobState.PENDING])) == [TS, TS + 1000]
+
+    # the same media sent to a paused group: a pending job still needs the file
+    h.fake.send(frame(att("gif", "video/mp4"), group="cGF1c2Vk"))
+    h.fake.send(frame(att("marker"), group=None))
+    await until(lambda: h.fake.deleted == ["marker"])
+
+    # once its jobs are finished, a dropped copy is deleted like any other
+    for j in h.store.jobs([JobState.PENDING]):
+        h.store.mark_done(j.id, "asset-1")
+    h.fake.send(frame(att("gif", "video/mp4"), group="cGF1c2Vk"))
+    await until(lambda: h.fake.deleted == ["marker", "gif"])
+    assert len(h.store.jobs(list(JobState))) == 2
+
+
 async def test_reconnects_after_server_drop(h: Harness) -> None:
     h.start()
     await until(lambda: len(h.fake.connections) == 1)

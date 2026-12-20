@@ -64,6 +64,10 @@ class JobState(StrEnum):
     FAILED = "failed"
 
 
+# Job states whose attachment must stay stored in signal-api.
+_UNFINISHED = "('pending', 'held')"
+
+
 # Admin actions (approve, decline, pause, resume, leave): allowed target states.
 ADMIN_TRANSITIONS: dict[GroupState, frozenset[GroupState]] = {
     GroupState.NEEDS_REVIEW: frozenset({GroupState.ACTIVE, GroupState.LEFT}),
@@ -167,7 +171,7 @@ class Job:
 
 @dataclass(frozen=True, slots=True)
 class Orphan:
-    """A stored attachment no job references."""
+    """A stored attachment no unfinished (pending or held) job references."""
 
     attachment_id: str
     first_seen_at: int
@@ -254,8 +258,48 @@ CREATE TABLE orphans (
 );
 """
 
+# Version 2: Signal reuses an attachment id when media is re-sent or forwarded,
+# so a job is identified by (attachment, sender, message timestamp), not by the
+# attachment alone. SQLite can't alter a UNIQUE constraint: rebuild the table
+# (all rows kept) inside the migration's transaction.
+_SCHEMA_V2 = """
+CREATE TABLE jobs_v2 (
+    id              INTEGER PRIMARY KEY,
+    attachment_id   TEXT NOT NULL,
+    group_id        TEXT NOT NULL REFERENCES groups (id),
+    album_id        TEXT NOT NULL,
+    sender_aci      TEXT NOT NULL,
+    message_ts      INTEGER NOT NULL,
+    content_type    TEXT NOT NULL,
+    state           TEXT NOT NULL DEFAULT 'pending'
+        CHECK (state IN ('pending', 'done', 'held', 'trashed', 'failed')),
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at INTEGER NOT NULL,
+    last_error      TEXT,
+    asset_id        TEXT,
+    -- set once the album add succeeded, before the attachment DELETE (I4)
+    album_added_at  INTEGER,
+    receipt_sent    INTEGER NOT NULL DEFAULT 0,
+    receipt_error   TEXT,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL,
+    UNIQUE (attachment_id, sender_aci, message_ts)
+);
+INSERT INTO jobs_v2 (id, attachment_id, group_id, album_id, sender_aci, message_ts,
+    content_type, state, attempts, next_attempt_at, last_error, asset_id, album_added_at,
+    receipt_sent, receipt_error, created_at, updated_at)
+SELECT id, attachment_id, group_id, album_id, sender_aci, message_ts,
+    content_type, state, attempts, next_attempt_at, last_error, asset_id, album_added_at,
+    receipt_sent, receipt_error, created_at, updated_at
+FROM jobs;
+DROP TABLE jobs;
+ALTER TABLE jobs_v2 RENAME TO jobs;
+CREATE INDEX jobs_pending ON jobs (state, next_attempt_at, id);
+CREATE INDEX jobs_message ON jobs (sender_aci, message_ts);
+"""
+
 # Index i upgrades user_version i -> i + 1; SCHEMA_VERSION == len(_MIGRATIONS).
-_MIGRATIONS: list[str] = [_SCHEMA_V1]
+_MIGRATIONS: list[str] = [_SCHEMA_V1, _SCHEMA_V2]
 SCHEMA_VERSION = len(_MIGRATIONS)
 
 
@@ -484,7 +528,12 @@ class Store:
     # -- jobs -------------------------------------------------------------
 
     def enqueue(self, jobs: Iterable[NewJob], *, now: int | None = None) -> int:
-        """Insert one envelope's jobs in one tx. Replays are ignored. Returns rows added."""
+        """Insert one envelope's jobs in one tx. Returns rows added.
+
+        A job is identified by (attachment, sender, message timestamp): a replayed
+        envelope adds nothing, while a re-sent or forwarded photo (Signal reuses
+        its attachment id) is a new message and gets its own job.
+        """
         t = now_ms() if now is None else now
         added = 0
         with self._tx() as db:
@@ -530,11 +579,20 @@ class Store:
         return counts
 
     def attachment_ids(self) -> set[str]:
-        """All attachment ids any job references (for orphan detection)."""
+        """All attachment ids any job references."""
         return {r["attachment_id"] for r in self._all("SELECT attachment_id FROM jobs")}
 
-    def has_job(self, attachment_id: str) -> bool:
-        return self._one("SELECT 1 FROM jobs WHERE attachment_id = ?", (attachment_id,)) is not None
+    def has_unfinished_job(self, attachment_id: str, *, except_job: int | None = None) -> bool:
+        """True if a ``pending`` or ``held`` job (other than ``except_job``) still
+        needs the stored attachment. Signal reuses attachment ids for re-sent and
+        forwarded media, so several jobs can share one; it is deleted only once
+        none of them needs it any more."""
+        row = self._one(
+            f"SELECT 1 FROM jobs WHERE attachment_id = ? AND state IN {_UNFINISHED}"  # noqa: S608
+            " AND id IS NOT ?",
+            (attachment_id, except_job),
+        )
+        return row is not None
 
     def next_pending_job(self, *, now: int | None = None) -> Job | None:
         """The oldest pending job whose backoff has elapsed."""
@@ -718,15 +776,21 @@ class Store:
     # -- orphaned attachments --------------------------------------------
 
     def observe_orphans(self, stored: Iterable[str], *, now: int | None = None) -> list[Orphan]:
-        """Record which of signal-api's ``stored`` attachment ids no job references.
+        """Record which of signal-api's ``stored`` attachment ids no unfinished
+        (``pending`` or ``held``) job references.
 
         ``stored`` is a ``GET /v1/attachments`` result fetched before this call.
         New orphans get ``first_seen_at = now``; rows for attachments that are
-        gone or now referenced by a job are dropped. Returns the orphans, oldest first.
+        gone or now referenced by an unfinished job are dropped. Returns the orphans, oldest first.
         """
         t = now_ms() if now is None else now
         with self._tx() as db:
-            referenced = {r[0] for r in db.execute("SELECT attachment_id FROM jobs")}
+            referenced = {
+                r[0]
+                for r in db.execute(
+                    f"SELECT attachment_id FROM jobs WHERE state IN {_UNFINISHED}"  # noqa: S608
+                )
+            }
             orphans = set(stored) - referenced
             known = {r[0] for r in db.execute("SELECT attachment_id FROM orphans")}
             db.executemany(
