@@ -1,0 +1,357 @@
+import sqlite3
+import threading
+from collections.abc import Iterator
+from pathlib import Path
+
+import pytest
+
+import sma.store as store_mod
+from sma.store import (
+    LOGIN_LOCK_MS,
+    LOGIN_MAX_FAILURES,
+    SCHEMA_VERSION,
+    GroupState,
+    InvalidTransition,
+    JobState,
+    NewJob,
+    ObservedGroup,
+    Setting,
+    Store,
+    backoff_ms,
+    sync_state,
+)
+
+GID = "group.YWJj"
+SENDER = "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9"
+
+
+@pytest.fixture
+def store(tmp_path: Path) -> Iterator[Store]:
+    s = Store(tmp_path / "sma.sqlite3")
+    yield s
+    s.close()
+
+
+def observed(member: bool = True, gid: str = GID, name: str = "Family") -> ObservedGroup:
+    return ObservedGroup(
+        id=gid, internal_id=gid.removeprefix("group."), name=name, member_count=4, member=member
+    )
+
+
+def active_group(store: Store, album: str = "album-1") -> None:
+    store.sync_groups([observed()], now=1)
+    store.transition_group(GID, GroupState.ACTIVE, album_id=album, now=2)
+
+
+def new_job(att: str, ts: int = 1000, sender: str = SENDER) -> NewJob:
+    return NewJob(att, GID, "album-1", sender, ts, "image/jpeg")
+
+
+# -- pure functions -----------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("member", "current", "expected"),
+    [
+        (True, None, GroupState.NEEDS_REVIEW),
+        (True, GroupState.LEFT, GroupState.NEEDS_REVIEW),
+        (True, GroupState.ACTIVE, None),
+        (True, GroupState.PAUSED, None),
+        (True, GroupState.NEEDS_REVIEW, None),
+        (True, GroupState.INVITED, None),
+        (False, GroupState.ACTIVE, GroupState.LEFT),
+        (False, GroupState.PAUSED, GroupState.LEFT),
+        (False, GroupState.NEEDS_REVIEW, GroupState.LEFT),
+        (False, None, GroupState.INVITED),
+        (False, GroupState.INVITED, None),
+        (False, GroupState.LEFT, None),
+    ],
+)
+def test_sync_state(member: bool, current: GroupState | None, expected: GroupState | None) -> None:
+    assert sync_state(member, current) is expected
+
+
+def test_backoff() -> None:
+    assert [backoff_ms(n) for n in (1, 2, 3)] == [5_000, 10_000, 20_000]
+    assert backoff_ms(50) == 15 * 60 * 1000
+
+
+# -- schema and settings --------------------------------------------------------
+
+
+def test_schema_wal_and_reopen(tmp_path: Path) -> None:
+    path = tmp_path / "sub" / "sma.sqlite3"
+    s = Store(path)
+    s.set_setting(Setting.BOT_ACI, SENDER)
+    s.close()
+    s = Store(path)
+    assert s.schema_version() == SCHEMA_VERSION
+    assert s.get_setting(Setting.BOT_ACI) == SENDER
+    s.close()
+    con = sqlite3.connect(path)
+    assert con.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    con.close()
+
+
+def test_newer_schema_refused(tmp_path: Path) -> None:
+    path = tmp_path / "sma.sqlite3"
+    Store(path).close()
+    con = sqlite3.connect(path)
+    con.execute(f"PRAGMA user_version = {SCHEMA_VERSION + 1}")
+    con.close()
+    with pytest.raises(RuntimeError, match="newer"):
+        Store(path)
+
+
+def test_settings(store: Store) -> None:
+    assert store.get_setting(Setting.IMMICH_URL) is None
+    store.set_setting(Setting.IMMICH_URL, "https://a")
+    store.set_setting(Setting.IMMICH_URL, "https://b")
+    assert store.get_setting(Setting.IMMICH_URL) == "https://b"
+
+
+def test_failed_tx_rolls_back(store: Store) -> None:
+    active_group(store)
+    with pytest.raises(sqlite3.IntegrityError):
+        store.enqueue([new_job("a"), NewJob("b", "group.unknown", "x", SENDER, 1, "image/jpeg")])
+    assert store.attachment_ids() == set()
+
+
+def test_busy_begin_is_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(store_mod, "BUSY_SLEEP_S", 0.01)
+    path = tmp_path / "sma.sqlite3"
+    s = Store(path)
+    s._db.execute("PRAGMA busy_timeout = 0")  # rely on our retry loop only
+    other = sqlite3.connect(path, isolation_level=None, check_same_thread=False)
+    other.execute("BEGIN IMMEDIATE")
+    with pytest.raises(sqlite3.OperationalError, match="locked"):
+        s.set_setting(Setting.USERNAME, "bot.01")
+    release = threading.Timer(0.05, lambda: other.execute("COMMIT"))
+    release.start()
+    s.set_setting(Setting.USERNAME, "bot.01")  # succeeds once the other writer commits
+    release.join()
+    assert s.get_setting(Setting.USERNAME) == "bot.01"
+    other.close()
+    s.close()
+
+
+# -- groups ---------------------------------------------------------------------
+
+
+def test_sync_new_member_group_needs_review(store: Store) -> None:
+    store.sync_groups([observed()], now=5)
+    g = store.group(GID)
+    assert g is not None
+    assert g.state is GroupState.NEEDS_REVIEW
+    assert g.first_seen_at == 5
+    assert store.group_by_internal_id("YWJj") == g
+
+
+def test_sync_unknown_non_member_is_invited(store: Store) -> None:
+    store.sync_groups([observed(member=False)])
+    g = store.group(GID)
+    assert g is not None
+    assert g.state is GroupState.INVITED
+
+
+def test_sync_updates_name_keeps_active(store: Store) -> None:
+    active_group(store)
+    store.sync_groups([observed(name="Renamed")], now=10)
+    g = store.group(GID)
+    assert g is not None
+    assert (g.state, g.name, g.album_id) == (GroupState.ACTIVE, "Renamed", "album-1")
+
+
+def test_removed_then_readded_preselects_previous_album(store: Store) -> None:
+    active_group(store)
+    store.sync_groups([observed(member=False)])
+    g = store.group(GID)
+    assert g is not None
+    assert g.state is GroupState.LEFT
+    assert g.album_id == "album-1"
+    store.sync_groups([observed()])
+    g = store.group(GID)
+    assert g is not None
+    assert (g.state, g.album_id, g.previous_album_id) == (GroupState.NEEDS_REVIEW, None, "album-1")
+
+
+def test_admin_transitions(store: Store) -> None:
+    store.sync_groups([observed()])
+    with pytest.raises(InvalidTransition, match="album"):
+        store.transition_group(GID, GroupState.ACTIVE)
+    with pytest.raises(InvalidTransition):
+        store.transition_group(GID, GroupState.PAUSED)
+    assert store.transition_group(GID, GroupState.ACTIVE, album_id="a").state is GroupState.ACTIVE
+    assert store.transition_group(GID, GroupState.PAUSED).state is GroupState.PAUSED
+    resumed = store.transition_group(GID, GroupState.ACTIVE)
+    assert (resumed.state, resumed.album_id) == (GroupState.ACTIVE, "a")
+    assert store.transition_group(GID, GroupState.LEFT).state is GroupState.LEFT
+    with pytest.raises(InvalidTransition):
+        store.transition_group(GID, GroupState.ACTIVE, album_id="a")
+    with pytest.raises(KeyError):
+        store.transition_group("group.nope", GroupState.LEFT)
+
+
+def test_decline_invited(store: Store) -> None:
+    store.sync_groups([observed(member=False)])
+    assert store.transition_group(GID, GroupState.LEFT).state is GroupState.LEFT
+
+
+def test_groups_filter(store: Store) -> None:
+    store.sync_groups([observed(), observed(member=False, gid="group.ZGVm", name="Other")])
+    assert [g.id for g in store.groups([GroupState.INVITED])] == ["group.ZGVm"]
+    assert len(store.groups()) == 2
+
+
+# -- jobs -----------------------------------------------------------------------
+
+
+def test_enqueue_is_idempotent(store: Store) -> None:
+    active_group(store)
+    assert store.enqueue([new_job("a"), new_job("b")], now=100) == 2
+    assert store.enqueue([new_job("a"), new_job("b"), new_job("c")], now=200) == 1
+    assert store.attachment_ids() == {"a", "b", "c"}
+
+
+def test_next_pending_oldest_first_and_backoff(store: Store) -> None:
+    active_group(store)
+    store.enqueue([new_job("a"), new_job("b")], now=100)
+    first = store.next_pending_job(now=100)
+    assert first is not None
+    assert first.attachment_id == "a"
+    assert first.state is JobState.PENDING
+    assert first.album_id == "album-1"
+    due = store.schedule_retry(first.id, "immich down", now=100)
+    assert due == 100 + backoff_ms(1)
+    nxt = store.next_pending_job(now=100)
+    assert nxt is not None
+    assert nxt.attachment_id == "b"
+    store.mark_done(nxt.id, "asset-b", now=101)
+    assert store.next_pending_job(now=101) is None
+    assert store.next_attempt_due() == due
+    again = store.next_pending_job(now=due)
+    assert again is not None
+    assert again.attachment_id == "a"
+    assert (again.attempts, again.last_error) == (1, "immich down")
+    assert store.oldest_pending_created_at() == 100
+
+
+def test_mark_done_updates_group_last_upload(store: Store) -> None:
+    active_group(store)
+    store.enqueue([new_job("a")], now=100)
+    job = store.next_pending_job(now=100)
+    assert job is not None
+    store.mark_done(job.id, "asset-a", now=150)
+    done = store.job(job.id)
+    assert done is not None
+    assert (done.state, done.asset_id) == (JobState.DONE, "asset-a")
+    g = store.group(GID)
+    assert g is not None
+    assert g.last_upload_at == 150
+
+
+def test_held_flags_group_and_retry_uses_new_album(store: Store) -> None:
+    active_group(store)
+    store.enqueue([new_job("a")], now=100)
+    job = store.next_pending_job(now=100)
+    assert job is not None
+    store.mark_held(job.id, "album add: 400", asset_id="asset-a", now=110)
+    g = store.group(GID)
+    assert g is not None
+    assert g.album_unavailable
+    assert [j.id for j in store.jobs([JobState.HELD])] == [job.id]
+    store.set_group_album(GID, "album-2")
+    g = store.group(GID)
+    assert g is not None
+    assert not g.album_unavailable
+    assert g.album_id == "album-2"
+    store.retry_job(job.id, now=120)
+    retried = store.next_pending_job(now=120)
+    assert retried is not None
+    assert (retried.id, retried.album_id, retried.asset_id) == (job.id, "album-2", "asset-a")
+    with pytest.raises(InvalidTransition):
+        store.retry_job(job.id)
+
+
+def test_trashed_and_failed_are_retryable(store: Store) -> None:
+    active_group(store)
+    store.enqueue([new_job("a"), new_job("b")], now=100)
+    a, b = store.jobs([JobState.PENDING])[::-1]
+    store.mark_trashed(a.id)
+    store.mark_failed(b.id, "415 unsupported")
+    states = {j.attachment_id: j.state for j in store.jobs(list(JobState))}
+    assert states == {"a": JobState.TRASHED, "b": JobState.FAILED}
+    store.retry_job(a.id)
+    store.retry_job(b.id)
+    assert len(store.jobs([JobState.PENDING])) == 2
+
+
+def test_mark_unknown_job(store: Store) -> None:
+    with pytest.raises(KeyError):
+        store.mark_done(999, None)
+
+
+# -- read receipts --------------------------------------------------------------
+
+
+def test_receipt_only_when_whole_message_done(store: Store) -> None:
+    active_group(store)
+    store.enqueue([new_job("a", ts=1), new_job("b", ts=1)])
+    store.enqueue([new_job("c", ts=2)])
+    jobs = {j.attachment_id: j for j in store.jobs([JobState.PENDING])}
+    assert not store.message_needs_receipt(SENDER, 1)
+    store.mark_done(jobs["a"].id, "x")
+    assert not store.message_needs_receipt(SENDER, 1)
+    store.mark_held(jobs["b"].id, "400")
+    assert not store.message_needs_receipt(SENDER, 1)
+    store.retry_job(jobs["b"].id)
+    store.mark_done(jobs["b"].id, "y")
+    assert store.message_needs_receipt(SENDER, 1)
+    assert not store.message_needs_receipt(SENDER, 2)
+    store.mark_receipt_sent(SENDER, 1)
+    assert not store.message_needs_receipt(SENDER, 1)
+    assert all(j.receipt_sent for j in store.jobs([JobState.DONE]))
+
+
+def test_receipt_never_for_trashed_or_other_sender(store: Store) -> None:
+    active_group(store)
+    other = "ffffffff-4e5f-6071-8293-a4b5c6d7e8f9"
+    store.enqueue([new_job("a", ts=1), new_job("b", ts=1, sender=other)])
+    a = next(j for j in store.jobs([JobState.PENDING]) if j.attachment_id == "a")
+    b = next(j for j in store.jobs([JobState.PENDING]) if j.attachment_id == "b")
+    store.mark_done(a.id, "x")
+    store.mark_trashed(b.id)
+    assert store.message_needs_receipt(SENDER, 1)
+    assert not store.message_needs_receipt(other, 1)
+    assert not store.message_needs_receipt(SENDER, 999)
+
+
+# -- audit, login throttle, last envelope ------------------------------------------
+
+
+def test_audit_log(store: Store) -> None:
+    store.audit("admin", "profile_name", "SMA Bot", now=1)
+    store.audit("admin", "username", "sma.01", now=2)
+    assert [(e.action, e.detail) for e in store.audit_log()] == [
+        ("username", "sma.01"),
+        ("profile_name", "SMA Bot"),
+    ]
+
+
+def test_login_throttle(store: Store) -> None:
+    for _ in range(LOGIN_MAX_FAILURES - 1):
+        assert not store.record_login_failure(now=0)
+    assert not store.login_locked(now=0)
+    assert store.record_login_failure(now=0)
+    assert store.login_locked(now=LOGIN_LOCK_MS - 1)
+    assert not store.login_locked(now=LOGIN_LOCK_MS)
+    store.record_login_failure(now=0)
+    store.reset_login_failures()
+    for _ in range(LOGIN_MAX_FAILURES - 1):
+        assert not store.record_login_failure(now=0)
+
+
+def test_last_envelope(store: Store) -> None:
+    assert store.last_envelope_at() is None
+    store.record_envelope(now=42)
+    assert store.last_envelope_at() == 42
