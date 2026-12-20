@@ -44,9 +44,13 @@ sma/
   immich_client.py the Immich calls SMA uses
   route.py         pure envelope -> jobs/drops decision
   uploader.py      job pipeline: fetch, dedupe, upload, album add, receipt
-  groups.py        groups.sync() against GET /v1/groups
+  groups.py        groups.sync() against GET /v1/groups; admin group actions
+  orphans.py       attachments no job references: list, delete, 7-day cleanup
+  health.py        the healthcheck behind `python -m sma health`
+  service.py       `serve`: receiver + uploader + startup work + web in one loop
   web/             FastAPI + Jinja + HTMX admin UI
-tests/             pytest (hermetic; Immich integration tests are opt-in)
+tests/             pytest (hermetic; Immich integration tests are opt-in:
+                   SMA_IT_IMMICH_URL=... SMA_IT_IMMICH_KEY=... uv run pytest)
 ```
 
 Not all modules exist yet; the layout is the target.

@@ -7,6 +7,7 @@ from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any
+from urllib.parse import unquote
 
 import uvicorn
 from starlette.applications import Starlette
@@ -56,8 +57,15 @@ class FakeSignalApi:
             return Response(status_code=status)
         if method == "GET" and path == "/v1/accounts" and self.accounts is not None:
             return JSONResponse(self.accounts)
-        if method == "GET" and path.startswith("/v1/groups/") and self.groups is not None:
-            return JSONResponse(self.groups)
+        if path.startswith("/v1/groups/") and self.groups is not None:
+            if method == "GET":
+                return JSONResponse(self.groups)
+            # POST .../{id}/join or .../{id}/quit: membership follows, like signal-api
+            *_, group_id, action = unquote(path).split("/")
+            for g in self.groups:
+                if g["id"] == group_id:
+                    g["member"] = action == "join"
+            return Response(status_code=204)
         if self.blobs is None or not path.startswith("/v1/attachments"):
             return None
         if method == "GET" and path == "/v1/attachments":

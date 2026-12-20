@@ -158,6 +158,14 @@ class Job:
 
 
 @dataclass(frozen=True, slots=True)
+class Orphan:
+    """A stored attachment no job references."""
+
+    attachment_id: str
+    first_seen_at: int
+
+
+@dataclass(frozen=True, slots=True)
 class AuditEntry:
     id: int
     at: int
@@ -226,8 +234,17 @@ CREATE TABLE runtime (
 INSERT INTO runtime (id) VALUES (1);
 """
 
+# signal-api lists attachments without timestamps, so an orphan's age is
+# counted from when SMA first saw it.
+_SCHEMA_V2 = """
+CREATE TABLE orphans (
+    attachment_id TEXT PRIMARY KEY,
+    first_seen_at INTEGER NOT NULL
+);
+"""
+
 # Index i upgrades user_version i -> i + 1; SCHEMA_VERSION == len(_MIGRATIONS).
-_MIGRATIONS: list[str] = [_SCHEMA_V1]
+_MIGRATIONS: list[str] = [_SCHEMA_V1, _SCHEMA_V2]
 SCHEMA_VERSION = len(_MIGRATIONS)
 
 
@@ -626,6 +643,36 @@ class Store:
                 " WHERE sender_aci = ? AND message_ts = ?",
                 (t, sender_aci, message_ts),
             )
+
+    # -- orphaned attachments --------------------------------------------
+
+    def observe_orphans(self, stored: Iterable[str], *, now: int | None = None) -> list[Orphan]:
+        """Record which of signal-api's ``stored`` attachment ids no job references.
+
+        ``stored`` is a ``GET /v1/attachments`` result fetched before this call.
+        New orphans get ``first_seen_at = now``; rows for attachments that are
+        gone or now referenced by a job are dropped. Returns the orphans, oldest first.
+        """
+        t = now_ms() if now is None else now
+        with self._tx() as db:
+            referenced = {r[0] for r in db.execute("SELECT attachment_id FROM jobs")}
+            orphans = set(stored) - referenced
+            known = {r[0] for r in db.execute("SELECT attachment_id FROM orphans")}
+            db.executemany(
+                "DELETE FROM orphans WHERE attachment_id = ?", [(a,) for a in known - orphans]
+            )
+            db.executemany(
+                "INSERT INTO orphans (attachment_id, first_seen_at) VALUES (?, ?)",
+                [(a, t) for a in orphans - known],
+            )
+            rows = db.execute(
+                "SELECT * FROM orphans ORDER BY first_seen_at, attachment_id"
+            ).fetchall()
+        return [Orphan(r["attachment_id"], r["first_seen_at"]) for r in rows]
+
+    def forget_orphan(self, attachment_id: str) -> None:
+        with self._tx() as db:
+            db.execute("DELETE FROM orphans WHERE attachment_id = ?", (attachment_id,))
 
     # -- audit log --------------------------------------------------------
 

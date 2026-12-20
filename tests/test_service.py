@@ -1,0 +1,130 @@
+"""Serve-level smoke tests: fake signal-api + fake Immich, the real task wiring."""
+
+import asyncio
+import os
+import signal
+import sys
+from collections.abc import Callable
+from pathlib import Path
+
+from sma.config import Config
+from sma.service import Service
+from sma.signal_client import SignalClient
+from sma.store import GroupState, JobState, Setting, Store
+from tests.fake_immich import KEY, FakeImmich, running_immich
+from tests.fake_signal_api import FakeSignalApi, running_fake
+
+ACI = "0a1b2c3d-4e5f-6071-8293-a4b5c6d7e8f9"
+SENDER = "11111111-2222-3333-4444-555555555555"
+TS = 1766226755654
+INTERNAL = "RmFtaWx5"
+GID = "group.Um1GdGFXeDU="
+
+
+async def until(cond: Callable[[], bool], limit_s: float = 10.0) -> None:
+    async with asyncio.timeout(limit_s):
+        while not cond():  # noqa: ASYNC110 - polling state owned by the code under test
+            await asyncio.sleep(0.02)
+
+
+def photo_frame(*ids: str) -> dict:
+    return {
+        "account": ACI,
+        "envelope": {
+            "sourceUuid": SENDER,
+            "timestamp": TS,
+            "dataMessage": {
+                "timestamp": TS,
+                "groupInfo": {"groupId": INTERNAL, "type": "DELIVER"},
+                "attachments": [
+                    {"id": i, "contentType": "image/jpeg", "filename": None, "isVoiceNote": False}
+                    for i in ids
+                ],
+            },
+        },
+    }
+
+
+def configure(store: Store, immich: FakeImmich) -> None:
+    store.set_setting(Setting.BOT_ACI, ACI)
+    store.set_setting(Setting.IMMICH_URL, immich.url)
+    store.set_setting(Setting.IMMICH_KEY, KEY)
+
+
+def prepare(fake: FakeSignalApi) -> None:
+    fake.groups = [
+        {"id": GID, "internal_id": INTERNAL, "name": "Family", "members": ["a"], "member": True}
+    ]
+    fake.blobs = {"orphan": b"x"}
+
+
+async def test_envelope_to_album_to_receipt(tmp_path: Path) -> None:
+    store = Store(tmp_path / "sma.sqlite3")
+    async with running_fake() as fake, running_immich() as immich:
+        prepare(fake)
+        signal_client = SignalClient(fake.url)
+        service = Service(Config(data_dir=tmp_path), store, signal_client)
+        task = asyncio.create_task(service.run())
+
+        await asyncio.sleep(0.2)
+        assert fake.requests == []  # not configured yet: nothing starts
+        assert fake.connections == []
+
+        configure(store, immich)
+        service.settings_changed()
+        await until(lambda: len(fake.connections) == 1)
+        assert fake.connections == [ACI]
+        assert fake.calls("GET", "/v1/groups/")  # startup sync
+        assert fake.calls("GET", "/v1/attachments")  # startup orphan pass
+        assert store.observe_orphans(["orphan"])[0].attachment_id == "orphan"
+
+        assert service.groups is not None
+        g = await service.groups.approve(GID, new_album_name="Family")
+        assert g.state is GroupState.ACTIVE
+        assert g.album_id is not None
+
+        blobs = fake.blobs
+        assert blobs is not None
+        blobs.update({"p1": b"\xff\xd8 one", "p2": b"\xff\xd8 two"})
+        fake.send(photo_frame("p1", "p2"))
+        await until(lambda: fake.receipts == [(SENDER, TS)])
+        album = immich.albums[g.album_id]
+        assert len(album.assets) == 2
+        assert sorted(blobs) == ["orphan"]
+        assert [j.state for j in store.jobs(list(JobState))] == [JobState.DONE] * 2
+
+        service.stop()
+        await asyncio.wait_for(task, 5)
+        assert task.exception() is None
+        await signal_client.aclose()
+    store.close()
+
+
+async def test_stop_before_setup_returns(tmp_path: Path) -> None:
+    store = Store(tmp_path / "sma.sqlite3")
+    service = Service(Config(data_dir=tmp_path), store, SignalClient("http://127.0.0.1:1"))
+    task = asyncio.create_task(service.run())
+    await asyncio.sleep(0.05)
+    service.stop()
+    await asyncio.wait_for(task, 2)
+    store.close()
+
+
+async def test_sigterm_exits_cleanly(tmp_path: Path) -> None:
+    """``python -m sma serve`` as a process: SIGTERM -> clean exit well within 30 s."""
+    async with running_fake() as fake, running_immich() as immich:
+        prepare(fake)
+        store = Store(tmp_path / "sma.sqlite3")
+        configure(store, immich)
+        store.close()
+        env = {**os.environ, "SMA_DATA_DIR": str(tmp_path), "SMA_SIGNAL_API": fake.url}
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable, "-m", "sma", "serve", env=env, stderr=asyncio.subprocess.PIPE
+        )
+        await until(lambda: len(fake.connections) == 1, limit_s=20)
+        proc.send_signal(signal.SIGTERM)
+        _, stderr = await asyncio.wait_for(proc.communicate(), 30)
+        log = stderr.decode()
+        assert proc.returncode == 0, log
+        assert log.index("receive: stopped") < log.index("uploader: stopped")
+        assert "serve: stopped" in log
