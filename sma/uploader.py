@@ -4,10 +4,11 @@ Per job (spec "Uploader"; every step is idempotent, I3):
 
 1. ``GET /v1/attachments/{id}``. A 404 means a previous run finished only if
    that run recorded the album add (``album_added_at``): then ``done``.
-   Otherwise the media never reached the album (trashed job retried,
-   attachment lost): ``failed``, and so no read receipt (I6, I10).
+   Otherwise the media never reached the album (attachment lost):
+   ``failed``, and so no read receipt (I6, I10).
 2. SHA-1, ``bulk-upload-check``: accept -> upload; duplicate -> reuse the
-   asset; trashed -> ``trashed``, delete the attachment (I6).
+   asset; trashed -> ``trashed`` (final, never retried), delete the
+   attachment (I6).
 3. ``POST /api/assets``, then record that this job uploaded the asset.
    Description: ``PATCH /api/assets/{id}`` with the message text and sender,
    only for an asset this job uploaded itself (also when a replay after a crash

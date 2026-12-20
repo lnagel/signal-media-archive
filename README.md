@@ -68,6 +68,11 @@ from `.env.example`. One-time setup:
 7. Message the bot, add it to a group, approve the group, send a test photo:
    expect it in the album, then a read receipt. Share albums in Immich.
 
+Activity page: `held` and `failed` jobs need attention and can be retried.
+`trashed` is final (the earlier copy is in Immich's trash on purpose); Retry is
+only for held and failed. Dismiss acknowledges a `failed` job for good
+(`dismissed`: final, no receipt, no retry).
+
 Update: `docker compose pull && docker compose up -d` (back up first when
 signal-api changes).
 

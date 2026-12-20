@@ -4,7 +4,7 @@
 <h1>Activity</h1>
 
 <h2>Needs attention</h2>
-{% if not attention %}<p>Nothing held, trashed or failed.</p>{% else %}
+{% if not attention %}<p>Nothing held or failed.</p>{% else %}
 <table>
   <tr><th>Job</th><th>Group</th><th>State</th><th>Error</th><th>Updated</th><th></th></tr>
   {% for j in attention %}
@@ -17,23 +17,35 @@
     <td><form method="post" action="/jobs/retry" class="inline">
       <input type="hidden" name="csrf" value="{{ csrf }}">
       <input type="hidden" name="job_id" value="{{ j.id }}">
-      <button>Retry</button></form></td>
+      <button>Retry</button></form>
+      {% if j.state == "failed" %}<form method="post" action="/jobs/dismiss" class="inline">
+      <input type="hidden" name="csrf" value="{{ csrf }}">
+      <input type="hidden" name="job_id" value="{{ j.id }}">
+      <button>Dismiss</button></form>{% endif %}</td>
   </tr>
   {% endfor %}
 </table>
 {% endif %}
 
-<h2>Latest uploads</h2>
-{% if not uploads %}<p>No uploads yet.</p>{% else %}
+<h2>Recent activity</h2>
+{% if not recent %}<p>No uploads yet.</p>{% else %}
 <table>
-  <tr><th>When</th><th>Group</th><th>Type</th><th>Asset</th><th>Receipt</th></tr>
-  {% for j in uploads %}
+  <tr><th>When</th><th>Group</th><th>Type</th><th>Result</th><th>Receipt</th></tr>
+  {% for j in recent %}
   <tr>
     <td>{{ j.updated_at | time }}</td>
     <td>{{ group_names.get(j.group_id, j.group_id) }}</td>
     <td>{{ j.content_type }}</td>
-    <td><code>{{ j.asset_id or "" }}</code></td>
+    {% if j.state == "trashed" %}
+    <td>skipped: earlier copy is in Immich trash</td>
+    <td></td>
+    {% elif j.state == "dismissed" %}
+    <td>dismissed: {{ j.last_error or "" }}</td>
+    <td></td>
+    {% else %}
+    <td>uploaded <code>{{ j.asset_id or "" }}</code></td>
     <td>{% if j.receipt_sent %}sent{% else %}waiting{% endif %}</td>
+    {% endif %}
   </tr>
   {% endfor %}
 </table>

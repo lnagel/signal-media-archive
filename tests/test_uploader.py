@@ -7,7 +7,7 @@ import pytest
 
 from sma.immich_client import ImmichClient
 from sma.signal_client import SignalClient
-from sma.store import GroupState, Job, JobState, NewJob, ObservedGroup, Store
+from sma.store import GroupState, InvalidTransition, Job, JobState, NewJob, ObservedGroup, Store
 from sma.uploader import ATTACHMENT_GONE, Uploader
 from tests.fake_immich import KEY, FakeAsset, FakeImmich, running_immich
 from tests.fake_signal_api import FakeSignalApi, running_fake
@@ -116,19 +116,19 @@ async def test_fresh_job_with_missing_attachment_fails_without_receipt(h: Harnes
     assert h.store.messages_needing_receipt() == []
 
 
-async def test_trashed_job_retried_after_delete_fails_without_receipt(h: Harness) -> None:
+async def test_trashed_is_final_and_not_retryable(h: Harness) -> None:
     h.immich.add_asset(b"trashed bytes", trashed=True)
     h.enqueue("p1", data=b"trashed bytes")
     j = await h.process("p1")
     assert j.state is JobState.TRASHED
     assert "p1" not in (h.signal.blobs or {})  # deleted with the trashed verdict
-    h.store.retry_job(j.id)  # admin Retry on the Activity page
-    j = await h.process("p1")
-    assert j.state is JobState.FAILED
-    assert j.last_error == ATTACHMENT_GONE
+    with pytest.raises(InvalidTransition):
+        h.store.retry_job(j.id)
+    j = h.store.job(j.id)
+    assert j is not None
+    assert j.state is JobState.TRASHED
     assert h.album_assets() == []
     assert h.signal.receipts == []
-    assert h.store.messages_needing_receipt() == []
 
 
 async def test_duplicate_reuses_the_asset(h: Harness) -> None:

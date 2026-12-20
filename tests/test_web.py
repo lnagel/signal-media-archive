@@ -564,6 +564,74 @@ async def test_activity_retry_wakes_uploader(admin: Harness) -> None:
     assert "Not done" in (await h.client.get("/activity")).text
 
 
+async def test_activity_attention_is_held_and_failed_trashed_is_final(admin: Harness) -> None:
+    h = admin
+    await h.post("/inbox/refresh", {}, page="/inbox")
+    album = h.immich.add_album("A")
+    await h.post("/groups/approve", {"group_id": GID, "album": album}, page="/inbox")
+    h.store.enqueue([NewJob(a, GID, album, SENDER, 1, "image/jpeg") for a in ("h1", "f1", "t1")])
+    jobs = {j.attachment_id: j for j in h.store.jobs([JobState.PENDING])}
+    h.store.mark_held(jobs["h1"].id, "album unavailable: 400")
+    h.store.mark_failed(jobs["f1"].id, "415 unsupported")
+    h.store.mark_trashed(jobs["t1"].id)
+
+    page = (await h.client.get("/activity")).text
+    attention, rest = page.split("<h2>Needs attention</h2>")[1].split("<h2>Recent activity</h2>")
+    recent = rest.split("<h2>Orphaned attachments</h2>")[0]
+    assert "<code>h1</code>" in attention
+    assert "<code>f1</code>" in attention
+    assert "<code>t1</code>" not in attention
+    assert attention.count("<button>Retry</button>") == 2
+    assert "skipped: earlier copy is in Immich trash" in recent
+    assert "<button" not in recent
+
+    t1 = jobs["t1"].id
+    await h.post("/jobs/retry", {"job_id": str(t1)}, page="/activity")
+    assert "is trashed: final" in (await h.client.get("/activity")).text
+    job = h.store.job(t1)
+    assert job is not None
+    assert job.state is JobState.TRASHED
+    assert all(a.action != "retry" for a in h.store.audit_log())
+
+
+async def test_activity_dismiss_failed(admin: Harness) -> None:
+    h = admin
+    await h.post("/inbox/refresh", {}, page="/inbox")
+    album = h.immich.add_album("A")
+    await h.post("/groups/approve", {"group_id": GID, "album": album}, page="/inbox")
+    h.store.enqueue([NewJob(a, GID, album, SENDER, 1, "image/jpeg") for a in ("h1", "f1")])
+    jobs = {j.attachment_id: j.id for j in h.store.jobs([JobState.PENDING])}
+    h.store.mark_held(jobs["h1"], "album unavailable: 400")
+    h.store.mark_failed(jobs["f1"], "415 unsupported")
+    attention = (await h.client.get("/activity")).text.split("<h2>Recent activity</h2>")[0]
+    assert attention.count("<button>Dismiss</button>") == 1  # failed only, not held
+
+    await h.post("/jobs/dismiss", {"job_id": str(jobs["h1"])}, page="/activity")
+    assert "is not failed" in (await h.client.get("/activity")).text
+    held = h.store.job(jobs["h1"])
+    assert held is not None
+    assert held.state is JobState.HELD
+
+    r = await h.client.post("/jobs/dismiss", data={"job_id": str(jobs["f1"]), "csrf": "forged"})
+    assert r.status_code == 403
+    failed = h.store.job(jobs["f1"])
+    assert failed is not None
+    assert failed.state is JobState.FAILED
+
+    await h.post("/jobs/dismiss", {"job_id": str(jobs["f1"])}, page="/activity")
+    job = h.store.job(jobs["f1"])
+    assert job is not None
+    assert job.state is JobState.DISMISSED
+    entry = h.store.audit_log()[0]
+    assert (entry.action, entry.detail) == ("dismiss", f"job {jobs['f1']}")
+    page = (await h.client.get("/activity")).text
+    attention, rest = page.split("<h2>Needs attention</h2>")[1].split("<h2>Recent activity</h2>")
+    recent = rest.split("<h2>Orphaned attachments</h2>")[0]
+    assert "<code>f1</code>" not in attention
+    assert "dismissed: 415 unsupported" in recent
+    assert "<button" not in recent
+
+
 async def test_activity_orphans_delete(admin: Harness) -> None:
     h = admin
     assert h.signal.blobs is not None
@@ -589,5 +657,7 @@ async def test_pages_need_login(h: Harness) -> None:
         assert (await h.client.get(path)).status_code == 200, path
     csrf = csrf_of((await anon.get("/login")).text)
     r = await anon.post("/jobs/retry", data={"csrf": csrf, "job_id": "1"})
+    assert r.headers["location"] == "/login"
+    r = await anon.post("/jobs/dismiss", data={"csrf": csrf, "job_id": "1"})
     assert r.headers["location"] == "/login"
     await anon.aclose()

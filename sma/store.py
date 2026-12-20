@@ -62,6 +62,7 @@ class JobState(StrEnum):
     HELD = "held"
     TRASHED = "trashed"
     FAILED = "failed"
+    DISMISSED = "dismissed"  # a failed job the admin acknowledged: final
 
 
 # Job states whose attachment must stay stored in signal-api.
@@ -311,8 +312,48 @@ ALTER TABLE jobs ADD COLUMN description TEXT NOT NULL DEFAULT '';
 ALTER TABLE jobs ADD COLUMN uploaded_at INTEGER;
 """
 
+# Version 4: the final state ``dismissed`` (an admin acknowledged a failed job).
+# SQLite can't alter a CHECK constraint: rebuild the table (all rows kept).
+_SCHEMA_V4 = """
+CREATE TABLE jobs_v4 (
+    id              INTEGER PRIMARY KEY,
+    attachment_id   TEXT NOT NULL,
+    group_id        TEXT NOT NULL REFERENCES groups (id),
+    album_id        TEXT NOT NULL,
+    sender_aci      TEXT NOT NULL,
+    message_ts      INTEGER NOT NULL,
+    content_type    TEXT NOT NULL,
+    state           TEXT NOT NULL DEFAULT 'pending'
+        CHECK (state IN ('pending', 'done', 'held', 'trashed', 'failed', 'dismissed')),
+    attempts        INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at INTEGER NOT NULL,
+    last_error      TEXT,
+    asset_id        TEXT,
+    -- set once the album add succeeded, before the attachment DELETE (I4)
+    album_added_at  INTEGER,
+    receipt_sent    INTEGER NOT NULL DEFAULT 0,
+    receipt_error   TEXT,
+    created_at      INTEGER NOT NULL,
+    updated_at      INTEGER NOT NULL,
+    description     TEXT NOT NULL DEFAULT '',
+    uploaded_at     INTEGER,
+    UNIQUE (attachment_id, sender_aci, message_ts)
+);
+INSERT INTO jobs_v4 (id, attachment_id, group_id, album_id, sender_aci, message_ts,
+    content_type, state, attempts, next_attempt_at, last_error, asset_id, album_added_at,
+    receipt_sent, receipt_error, created_at, updated_at, description, uploaded_at)
+SELECT id, attachment_id, group_id, album_id, sender_aci, message_ts,
+    content_type, state, attempts, next_attempt_at, last_error, asset_id, album_added_at,
+    receipt_sent, receipt_error, created_at, updated_at, description, uploaded_at
+FROM jobs;
+DROP TABLE jobs;
+ALTER TABLE jobs_v4 RENAME TO jobs;
+CREATE INDEX jobs_pending ON jobs (state, next_attempt_at, id);
+CREATE INDEX jobs_message ON jobs (sender_aci, message_ts);
+"""
+
 # Index i upgrades user_version i -> i + 1; SCHEMA_VERSION == len(_MIGRATIONS).
-_MIGRATIONS: list[str] = [_SCHEMA_V1, _SCHEMA_V2, _SCHEMA_V3]
+_MIGRATIONS: list[str] = [_SCHEMA_V1, _SCHEMA_V2, _SCHEMA_V3, _SCHEMA_V4]
 SCHEMA_VERSION = len(_MIGRATIONS)
 
 
@@ -716,6 +757,19 @@ class Store:
         with self._tx() as db:
             self._finish(db, job_id, JobState.FAILED, t, error=error)
 
+    def dismiss_job(self, job_id: int, *, now: int | None = None) -> None:
+        """Admin Dismiss of a failed job: ``dismissed``, final (never retried, no
+        receipt, its attachment unprotected). ``last_error`` is kept for history."""
+        t = now_ms() if now is None else now
+        with self._tx() as db:
+            cur = db.execute(
+                "UPDATE jobs SET state = 'dismissed', updated_at = ?"
+                " WHERE id = ? AND state = 'failed'",
+                (t, job_id),
+            )
+            if cur.rowcount == 0:
+                raise InvalidTransition(f"job {job_id} is not failed")
+
     def schedule_retry(self, job_id: int, error: str, *, now: int | None = None) -> int:
         """Transient failure: stay pending, back off. Returns the next attempt time."""
         t = now_ms() if now is None else now
@@ -733,9 +787,11 @@ class Store:
         return due
 
     def retry_job(self, job_id: int, *, now: int | None = None) -> None:
-        """Admin Retry of a held, trashed or failed job: pending now, current album.
+        """Admin Retry of a held or failed job: pending now, current album.
 
         The album is re-resolved from the group so that "remap, then Retry" works.
+        ``trashed`` is final (the earlier copy is in Immich's trash on purpose):
+        never retryable.
         """
         t = now_ms() if now is None else now
         with self._tx() as db:
@@ -744,11 +800,16 @@ class Store:
                 " last_error = NULL, updated_at = ?,"
                 " album_id = coalesce("
                 "   (SELECT album_id FROM groups WHERE groups.id = jobs.group_id), album_id)"
-                " WHERE id = ? AND state IN ('held', 'trashed', 'failed')",
+                " WHERE id = ? AND state IN ('held', 'failed')",
                 (t, t, job_id),
             )
             if cur.rowcount == 0:
-                raise InvalidTransition(f"job {job_id} is not held, trashed or failed")
+                row = db.execute("SELECT state FROM jobs WHERE id = ?", (job_id,)).fetchone()
+                if row is not None and row["state"] == JobState.TRASHED:
+                    raise InvalidTransition(
+                        f"job {job_id} is trashed: final, its earlier copy is in Immich trash"
+                    )
+                raise InvalidTransition(f"job {job_id} is not held or failed")
 
     def message_needs_receipt(self, sender_aci: str, message_ts: int) -> bool:
         """True when every job of the message is ``done`` and no receipt was sent

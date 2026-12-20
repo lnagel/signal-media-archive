@@ -606,8 +606,8 @@ def _activity_routes(app: FastAPI) -> None:
         return _render(
             request,
             "activity.html",
-            uploads=store.jobs([JobState.DONE], limit=50),
-            attention=store.jobs([JobState.HELD, JobState.TRASHED, JobState.FAILED], limit=200),
+            recent=store.jobs([JobState.DONE, JobState.TRASHED, JobState.DISMISSED], limit=50),
+            attention=store.jobs([JobState.HELD, JobState.FAILED], limit=200),
             group_names={g.id: g.name for g in store.groups()},
             orphans=orphans or [],
             orphans_error=orphans_error,
@@ -626,6 +626,17 @@ def _activity_routes(app: FastAPI) -> None:
                 web.service.uploader.wake()
 
         return await _act(request, "/activity", "Job queued again.", run)
+
+    @app.post("/jobs/dismiss")
+    async def dismiss(request: Request) -> Response:
+        web, form = await _admin_form(request)
+
+        async def run() -> None:
+            job_id = int(_field(form, "job_id"))
+            web.service.store.dismiss_job(job_id)
+            web.service.store.audit(ACTOR, "dismiss", f"job {job_id}")
+
+        return await _act(request, "/activity", "Job dismissed.", run)
 
     @app.post("/orphans/delete")
     async def delete(request: Request) -> Response:

@@ -94,9 +94,9 @@ def test_schema_wal_and_reopen(tmp_path: Path) -> None:
     con.close()
 
 
-def test_schema_is_version_3(tmp_path: Path) -> None:
+def test_schema_is_version_4(tmp_path: Path) -> None:
     s = Store(tmp_path / "sma.sqlite3")
-    assert s.schema_version() == SCHEMA_VERSION == 3
+    assert s.schema_version() == SCHEMA_VERSION == 4
     s.close()
 
 
@@ -179,7 +179,7 @@ def test_migration_v2_to_v3_keeps_jobs_and_adds_description(tmp_path: Path) -> N
     con.close()
 
     s = Store(path)
-    assert s.schema_version() == 3
+    assert s.schema_version() == SCHEMA_VERSION
     jobs = sorted(s.jobs(list(JobState)), key=lambda j: j.id)
     assert [(j.id, j.attachment_id, j.state, j.asset_id) for j in jobs] == [
         (7, "gif", JobState.DONE, "asset-1"),
@@ -195,6 +195,52 @@ def test_migration_v2_to_v3_keeps_jobs_and_adds_description(tmp_path: Path) -> N
     assert s.enqueue([NewJob("p2", GID, "album-1", SENDER, 3000, "image/jpeg", "Hi\nAlice")]) == 1
     (p2,) = [j for j in s.jobs(list(JobState)) if j.attachment_id == "p2"]
     assert p2.description == "Hi\nAlice"
+    s.close()
+
+
+def test_migration_v3_to_v4_keeps_jobs_and_allows_dismissed(tmp_path: Path) -> None:
+    path = tmp_path / "sma.sqlite3"
+    con = sqlite3.connect(path)
+    for schema in (store_mod._SCHEMA_V1, store_mod._SCHEMA_V2, store_mod._SCHEMA_V3):
+        con.executescript(schema)
+    con.execute("PRAGMA user_version = 3")
+    con.execute(
+        "INSERT INTO groups (id, internal_id, state, album_id, first_seen_at, updated_at)"
+        " VALUES (?, 'YWJj', 'active', 'album-1', 1, 1)",
+        (GID,),
+    )
+    con.executemany(
+        "INSERT INTO jobs (id, attachment_id, group_id, album_id, sender_aci, message_ts,"
+        " content_type, state, attempts, next_attempt_at, last_error, asset_id,"
+        " album_added_at, receipt_sent, receipt_error, created_at, updated_at,"
+        " description, uploaded_at)"
+        " VALUES (?, ?, ?, 'album-1', ?, ?, 'image/jpeg', ?, 0, 5, ?, ?, ?, ?, ?, 3, 4, ?, ?)",
+        [
+            (7, "gif", GID, SENDER, 1000, "done", None, "asset-1", 9, 1, None, "Hi", 8),
+            (8, "p1", GID, OTHER, 1500, "failed", "415", None, None, 0, "HTTP 400", "", None),
+            (9, "p2", GID, SENDER, 2000, "trashed", "in trash", None, None, 0, None, "", None),
+            (10, "p3", GID, SENDER, 2500, "held", "400", "asset-3", None, 0, None, "Yo", 6),
+        ],
+    )
+    con.commit()
+    before = con.execute("SELECT * FROM jobs ORDER BY id").fetchall()
+    con.close()
+
+    s = Store(path)
+    assert s.schema_version() == SCHEMA_VERSION == 4
+    after = s._db.execute("SELECT * FROM jobs ORDER BY id").fetchall()
+    assert [tuple(r) for r in after] == before  # every row and column kept, same order
+    indexes = {r[0] for r in s._db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    assert {"jobs_pending", "jobs_message"} <= indexes
+    assert s._db.execute("PRAGMA foreign_key_check").fetchall() == []
+    s.dismiss_job(8)
+    dismissed = s.job(8)
+    assert dismissed is not None
+    assert (dismissed.state, dismissed.last_error) == (JobState.DISMISSED, "415")
+    with pytest.raises(sqlite3.IntegrityError):
+        s._db.execute("UPDATE jobs SET state = 'bogus' WHERE id = 7")
+    assert s.enqueue([new_job("gif", ts=3000)], now=10) == 1
+    assert s.enqueue([new_job("gif", ts=1000)], now=10) == 0
     s.close()
 
 
@@ -441,7 +487,7 @@ def test_held_flags_group_and_retry_uses_new_album(store: Store) -> None:
         store.retry_job(job.id)
 
 
-def test_trashed_and_failed_are_retryable(store: Store) -> None:
+def test_failed_is_retryable_trashed_is_final(store: Store) -> None:
     active_group(store)
     store.enqueue([new_job("a"), new_job("b")], now=100)
     a, b = store.jobs([JobState.PENDING])[::-1]
@@ -449,9 +495,43 @@ def test_trashed_and_failed_are_retryable(store: Store) -> None:
     store.mark_failed(b.id, "415 unsupported")
     states = {j.attachment_id: j.state for j in store.jobs(list(JobState))}
     assert states == {"a": JobState.TRASHED, "b": JobState.FAILED}
-    store.retry_job(a.id)
+    with pytest.raises(InvalidTransition):
+        store.retry_job(a.id)
     store.retry_job(b.id)
-    assert len(store.jobs([JobState.PENDING])) == 2
+    states = {j.attachment_id: j.state for j in store.jobs(list(JobState))}
+    assert states == {"a": JobState.TRASHED, "b": JobState.PENDING}
+
+
+def test_dismiss_only_failed_and_it_is_final(store: Store) -> None:
+    active_group(store)
+    store.enqueue([new_job(a, ts=1) for a in ("f", "h", "t", "d", "p")], now=100)
+    jobs = {j.attachment_id: j.id for j in store.jobs([JobState.PENDING])}
+    store.mark_failed(jobs["f"], "415 unsupported")
+    store.mark_held(jobs["h"], "400")
+    store.mark_trashed(jobs["t"])
+    store.mark_done(jobs["d"], "x")
+    for key in ("h", "t", "d", "p"):
+        with pytest.raises(InvalidTransition):
+            store.dismiss_job(jobs[key])
+    with pytest.raises(InvalidTransition):
+        store.dismiss_job(999)
+    store.dismiss_job(jobs["f"], now=200)
+    job = store.job(jobs["f"])
+    assert job is not None
+    assert (job.state, job.last_error, job.updated_at) == (
+        JobState.DISMISSED,
+        "415 unsupported",
+        200,
+    )
+    with pytest.raises(InvalidTransition):
+        store.retry_job(jobs["f"])  # never retried
+    with pytest.raises(InvalidTransition):
+        store.dismiss_job(jobs["f"])
+    assert not store.has_unfinished_job("f")  # doesn't protect its attachment
+    for key in ("h", "t", "p"):  # the rest of the message completes...
+        store._db.execute("UPDATE jobs SET state = 'done' WHERE id = ?", (jobs[key],))
+    assert not store.message_needs_receipt(SENDER, 1)  # ...still no receipt
+    assert store.messages_needing_receipt() == []
 
 
 def test_mark_unknown_job(store: Store) -> None:
