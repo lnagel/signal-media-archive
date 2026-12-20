@@ -1,0 +1,42 @@
+# Override for the development sandbox only, never production:
+#   docker compose -f compose.yml -f compose.sandbox.yml up -d --build --no-deps sma
+# No Traefik: the admin UI is published on host port 8000 over plain HTTP
+# (`sbx port publish <sandbox-name> 8000:8000`).
+name: sma-sandbox   # own project: cannot clash with the running `sma-dev` stack
+
+services:
+  signal-api:
+    # !!! This bind mount is the LIVE bot registration, which the `sma-dev`
+    # stack's signal-api already uses. Two signal-cli processes on one data
+    # directory are forbidden (I11). Hence the profile: this service starts
+    # only with `--profile live-account`, and only after `sma-dev`'s signal-api
+    # has been stopped. See spec "Operating the live account".
+    profiles: [live-account]
+    volumes: !override
+      - /mnt/sandbox/sma/signal-cli-data:/home/.local/share/signal-cli
+
+  sma:
+    image: sma:dev
+    build: .
+    depends_on: !reset []   # sma alone; it retries signal-api by itself
+    environment:
+      SMA_INSECURE_HTTP: "true"   # no TLS in the sandbox: no Secure cookie, no HSTS
+      SMA_FORWARDED_ALLOW_IPS: ""  # no proxy in front: trust no X-Forwarded-*
+    ports:
+      - "8000:8000"
+    # Deviation from I7, sandbox only: sma also joins the lab Immich's network
+    # and is configured (in Setup) with http://immich_server:2283 instead of
+    # https://immich.<domain> through Traefik.
+    networks: [signal-internal, sma-edge, immich_default]
+    labels:
+      traefik.enable: "false"
+
+networks:
+  # Docker publishes ports only through a non-internal network, and sma must
+  # be reachable from the host here. Simplest: sma-edge is a normal bridge in
+  # the sandbox (it has no Traefik on it anyway), under its own name.
+  sma-edge:
+    name: sma-sandbox-edge
+    internal: false
+  immich_default:
+    external: true

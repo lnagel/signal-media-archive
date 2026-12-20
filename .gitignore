@@ -13,3 +13,4 @@ build/
 *.db
 *.db-wal
 *.db-shm
+!.env.example

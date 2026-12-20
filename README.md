@@ -33,6 +33,69 @@ Image:
 docker build -t sma:dev .  # non-root user `sma`, data in /data
 ```
 
+## Deploy
+
+Production uses `compose.yml` (project `signal-media-archive`) with a `.env`
+from `.env.example`. One-time setup:
+
+1. Register the bot account (no phone number) in Signal Android; keep the
+   Account ID and Recovery Key in the password manager.
+2. In Immich, create the user `signal-archive` and an API key with only
+   `asset.upload`, `album.read`, `album.create`, `albumAsset.create`.
+3. Attach Traefik to the `sma-edge` network with aliases `immich.<domain>` and
+   `sma.<domain>`; it provides the `lan-wg-only` and `hsts` middlewares.
+4. `docker compose up -d`; read the setup token in `docker compose logs sma`.
+5. The owner, and only the owner, recovers the bot into signal-api:
+
+   ```bash
+   docker compose stop signal-api
+   read -rp  'Account ID: ' ACI
+   read -rsp 'Recovery Key: ' RK; echo
+   docker compose run --rm --entrypoint signal-cli signal-api -a "$ACI" register --recovery-key "$RK"
+   unset RK
+   docker compose start signal-api
+   ```
+6. Open `https://sma.<domain>`: token, admin password, Immich URL + key, bot
+   ACI; then set the profile name and re-claim the username (stores the
+   invite link).
+7. Message the bot, add it to a group, approve the group, send a test photo:
+   expect it in the album, then a read receipt. Share albums in Immich.
+
+Update: `docker compose pull && docker compose up -d` (back up first when
+signal-api changes).
+
+**The `signal-cli` volume is the bot's registration.** Rules:
+
+- Stop signal-api before any signal-cli command (`stop`, then
+  `run --rm --entrypoint signal-cli signal-api …`, then `start`); use the CLI
+  for recovery only.
+- Never run two copies of the registration (dev and production, or a restored
+  backup next to the live one), and never downgrade signal-cli-rest-api.
+- Never attach a second subscriber to the receive WebSocket.
+- Back up before any change; restore only with signal-api stopped, into an
+  empty volume. The archive holds identity keys: keep it encrypted, off the
+  server.
+
+  ```bash
+  docker compose stop signal-api
+  docker run --rm -v signal-media-archive_signal-cli:/v -v "$PWD":/b busybox tar czf /b/signal-cli-$(date +%F).tgz -C /v .
+  docker compose start signal-api
+  ```
+
+### Development sandbox
+
+`compose.sandbox.yml` (project `sma-sandbox`) builds `sma:dev`, publishes the
+UI on port 8000 over plain HTTP, has no Traefik, and joins the lab Immich's
+`immich_default` network (Immich URL `http://immich_server:2283`). Its
+signal-api bind-mounts the live dev registration and is behind the profile
+`live-account`, so it never starts by accident while another signal-api uses
+that directory.
+
+```bash
+docker compose -f compose.yml -f compose.sandbox.yml up -d --build --no-deps sma
+docker compose -f compose.yml -f compose.sandbox.yml down -v   # -v: drop setup state
+```
+
 ## Layout
 
 ```
