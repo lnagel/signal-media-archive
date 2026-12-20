@@ -1,0 +1,49 @@
+[project]
+name = "sma"
+version = "0.1.0"
+description = "Signal Media Archive: archive photos and videos from approved Signal groups into Immich albums"
+readme = "README.md"
+requires-python = ">=3.15"
+dependencies = [
+    "httpx2[ws]",
+    "fastapi",
+    "uvicorn",
+    "jinja2",
+    "python-multipart",
+    "argon2-cffi",
+    "itsdangerous",
+]
+
+[dependency-groups]
+dev = [
+    "ruff",
+    "ty",
+    "pytest",
+    "pytest-asyncio",
+]
+
+[build-system]
+requires = ["uv_build>=0.13,<0.14"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "sma"
+module-root = ""
+
+[tool.ruff]
+line-length = 100
+target-version = "py315"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM", "RUF", "ASYNC", "S", "PT"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101"]
+
+[tool.ty.environment]
+python-version = "3.15"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
