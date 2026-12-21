@@ -23,7 +23,7 @@ class Config:
     signal_api: str = "http://signal-api:8080"
     host: str = "0.0.0.0"  # noqa: S104 - container listens on its own network only
     port: int = 8000
-    # Sandbox without Traefik only: session cookie without `Secure`, no HSTS.
+    # Local testing without Traefik/TLS only: session cookie without `Secure`, no HSTS.
     insecure_http: bool = False
     # Peers whose X-Forwarded-* headers uvicorn trusts (Traefik): comma-separated
     # IPs or CIDRs. Empty (the default): no proxy headers are trusted at all.

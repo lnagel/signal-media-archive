@@ -50,20 +50,16 @@ jobs:
           cache-to: type=gha,mode=max
       - name: Summary
         env:
-          IMAGE: ghcr.io/${{ github.repository }}
           DIGEST: ${{ steps.build.outputs.digest }}
           TAGS: ${{ steps.meta.outputs.tags }}
         run: |
-          image="${IMAGE,,}"
           {
             echo "### Image pushed"
-            echo
-            echo "Digest: \`$DIGEST\`"
-            echo
-            echo "Pin in production: \`SMA_IMAGE=$image@$DIGEST\`"
             echo
             echo "Tags:"
             echo '```'
             echo "$TAGS"
             echo '```'
+            echo
+            echo "Digest: \`$DIGEST\`"
           } >> "$GITHUB_STEP_SUMMARY"

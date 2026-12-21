@@ -1,0 +1,58 @@
+# Adjust the Traefik network, entrypoint, cert resolver and Host() below to your setup.
+services:
+  signal-api:
+    image: bbernhard/signal-cli-rest-api:latest
+    restart: unless-stopped
+    read_only: true
+    tmpfs: ["/tmp:exec", "/run:exec,mode=1777"]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    environment:
+      MODE: json-rpc
+      JSON_RPC_RECEIVE_MODE: manual
+      JSON_RPC_IGNORE_STORIES: "true"
+      JSON_RPC_IGNORE_STICKERS: "true"
+      JSON_RPC_IGNORE_AVATARS: "true"
+    volumes:
+      - signal-cli:/home/.local/share/signal-cli
+    networks: [default, sma]
+    mem_limit: 768m
+
+  sma:
+    image: ghcr.io/lnagel/signal-media-archive:main
+    restart: unless-stopped
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    stop_grace_period: 30s
+    environment:
+      SMA_FORWARDED_ALLOW_IPS: "172.16.0.0/12"
+      # SMA_TRACE: redacted
+    volumes:
+      - sma-data:/data
+    healthcheck:
+      test: ["CMD", "python", "-m", "sma", "health"]
+      interval: 60s
+    depends_on:
+      signal-api:
+        condition: service_healthy
+    labels:
+      - traefik.enable=true
+      - traefik.docker.network=traefik
+      - traefik.http.routers.sma.rule=Host(`sma.example.org`)
+      - traefik.http.routers.sma.entrypoints=websecure
+      - traefik.http.routers.sma.tls=true
+      - traefik.http.routers.sma.tls.certresolver=letsencrypt
+      - traefik.http.services.sma.loadbalancer.server.port=8000
+    networks: [traefik, sma]
+
+volumes:
+  signal-cli: {}
+  sma-data: {}
+
+networks:
+  traefik:
+    external: true
+  sma:
+    internal: true

@@ -40,19 +40,33 @@ docker build -t sma:dev .  # non-root user `sma`, data in /data
   requires the gate, then builds `linux/amd64` + `linux/arm64` and pushes
   `ghcr.io/lnagel/signal-media-archive` with tags `main` and `sha-<short sha>`.
   `latest` and version tags come with releases.
-- The job summary shows the pushed digest. Deploy by digest, not by tag:
-
-  ```bash
-  docker pull ghcr.io/lnagel/signal-media-archive@sha256:<digest>
-  # .env: SMA_IMAGE=ghcr.io/lnagel/signal-media-archive@sha256:<digest>
-  ```
+- The job summary lists the pushed tags (and the digest, for reference).
+  `compose.yaml` uses the `main` tag; switch it to a release tag once
+  releases exist.
 
 TODO: the Immich contract test in CI, and Renovate (pin action digests).
 
 ## Deploy
 
-Production uses `compose.yml` (project `signal-media-archive`) with a `.env`
-from `.env.example`. One-time setup:
+Production uses `compose.yaml` behind [Traefik](https://traefik.io/). The
+compose project name is the name of the directory holding `compose.yaml`
+(called `<project>` below, e.g. `signal-media-archive`); the named volumes are
+`<project>_signal-cli` and `<project>_sma-data`. There is no `.env`: edit
+`compose.yaml` directly.
+
+- **Traefik**: `sma` joins an existing external Docker network `traefik`
+  (`traefik.docker.network=traefik`) and an internal network `sma` shared
+  with signal-api. The entrypoint (`websecure`), cert resolver
+  (`letsencrypt`) and ``Host(`sma.example.org`)`` in the labels are
+  placeholders: adapt them to your Traefik.
+- **Images by tag**: `ghcr.io/lnagel/signal-media-archive:main` for now,
+  release tags later; signal-api is `bbernhard/signal-cli-rest-api`.
+- **Start order**: `sma` waits for signal-api's healthcheck
+  (`depends_on: condition: service_healthy`).
+- **`SMA_FORWARDED_ALLOW_IPS`**: the address range Traefik connects from;
+  set it to match your Docker networks.
+
+One-time setup:
 
 1. Register the bot account (no phone number) in Signal Android; keep the
    Account ID and Recovery Key in the password manager.
@@ -63,8 +77,7 @@ from `.env.example`. One-time setup:
    `PATCH /assets/{id}` (description: the message text, then the sender's
    name; skipped with a warning if `asset.update` is missing) and
    `PUT /albums/{id}/assets`.
-3. Attach Traefik to the `sma-edge` network with aliases `immich.<domain>` and
-   `sma.<domain>`; it provides the `lan-wg-only` and `hsts` middlewares.
+3. Adapt the Traefik labels in `compose.yaml` (see above).
 4. `docker compose up -d`; read the setup token in `docker compose logs sma`.
 5. The owner, and only the owner, recovers the bot into signal-api:
 
@@ -76,9 +89,9 @@ from `.env.example`. One-time setup:
    unset RK
    docker compose start signal-api
    ```
-6. Open `https://sma.<domain>`: token, admin password, Immich URL + key, bot
-   ACI; then set the profile name and re-claim the username (stores the
-   invite link).
+6. Open `https://sma.example.org` (your host): token, admin password, Immich
+   URL + key, bot ACI; then set the profile name and re-claim the username
+   (stores the invite link).
 7. Message the bot, add it to a group, approve the group, send a test photo:
    expect it in the album, then a read receipt. Share albums in Immich.
 
@@ -87,13 +100,15 @@ Activity page: `held` and `failed` jobs need attention and can be retried.
 only for held and failed. Dismiss acknowledges a `failed` job for good
 (`dismissed`: final, no receipt, no retry).
 
-Update: `docker compose pull && docker compose up -d` (back up first when
-signal-api changes).
+Update: `docker compose pull && docker compose up -d`. When the signal-api
+image changes, back up the registration first (see below).
 
 ### Forgot the admin password
 
 ```bash
 docker compose exec sma python -m sma reset-password
+# without compose (e.g. a terminal in a UI like Arcane):
+docker exec $(docker ps -qf label=com.docker.compose.service=sma) python -m sma reset-password
 ```
 
 It deletes only the admin password hash, stores a new one-time setup token
@@ -125,14 +140,25 @@ This is the one sanctioned write to SQLite from a second process while
 
   ```bash
   docker compose stop signal-api
-  docker run --rm -v signal-media-archive_signal-cli:/v -v "$PWD":/b busybox tar czf /b/signal-cli-$(date +%F).tgz -C /v .
+  docker run --rm -v <project>_signal-cli:/v -v "$PWD":/b busybox tar czf /b/signal-cli-$(date +%F).tgz -C /v .
   docker compose start signal-api
   ```
 
+  Restore (signal-api stopped, empty volume; `-p` keeps ownership, uid 1000):
+
+  ```bash
+  docker compose stop signal-api
+  docker run --rm -v <project>_signal-cli:/v -v "$PWD":/b busybox tar xzpf /b/signal-cli-<date>.tgz -C /v
+  docker compose start signal-api
+  ```
+
+  `<project>` is the compose project name (the directory of `compose.yaml`);
+  `docker volume ls` shows the exact volume name.
+
 ### Debug trace
 
-To investigate a problem, set `SMA_TRACE=redacted` in `.env` and restart:
-`docker compose up -d sma`. Each start then writes one file,
+To investigate a problem, uncomment `SMA_TRACE: redacted` in `compose.yaml`
+(or set `full`) and apply it: `docker compose up -d sma`. Each start then writes one file,
 `/data/trace/sma-trace-<UTC start>.jsonl` (for example
 `sma-trace-20261221T091403Z.jsonl`), with one JSON object per line: every
 received envelope (`"type": "envelope"`) and debug lines at every decision
@@ -150,23 +176,10 @@ docker compose cp sma:/data/trace/sma-trace-20261221T091403Z.jsonl .
 - `full` keeps everything, including private message content: treat the file
   as private.
 - One file per start: an issue spanning restarts needs each file. There is no
-  size cap or rotation; delete old files yourself and unset `SMA_TRACE` when done.
+  size cap or rotation; delete old files yourself and comment `SMA_TRACE` out
+  again when done.
 - Secrets (Immich key, admin password, setup token, session key) are never
   written to the trace.
-
-### Development sandbox
-
-`compose.sandbox.yml` (project `sma-sandbox`) builds `sma:dev`, publishes the
-UI on port 8000 over plain HTTP, has no Traefik, and joins the lab Immich's
-`immich_default` network (Immich URL `http://immich_server:2283`). Its
-signal-api bind-mounts the live dev registration and is behind the profile
-`live-account`, so it never starts by accident while another signal-api uses
-that directory.
-
-```bash
-docker compose -f compose.yml -f compose.sandbox.yml up -d --build --no-deps sma
-docker compose -f compose.yml -f compose.sandbox.yml down -v   # -v: drop setup state
-```
 
 ## Layout
 
@@ -199,7 +212,7 @@ tests/             pytest (hermetic; Immich integration tests are opt-in:
 | `SMA_HOST`, `SMA_PORT` | `0.0.0.0`, `8000` | web UI |
 | `SMA_FORWARDED_ALLOW_IPS` | empty | IPs/CIDRs (Traefik) whose `X-Forwarded-*` headers are trusted; empty trusts none |
 | `SMA_TRACE` | empty | debug trace: `redacted` or `full`, see "Debug trace"; any other value fails at startup |
-| `SMA_INSECURE_HTTP` | `false` | sandbox without TLS only: no `Secure` cookie flag, no HSTS, and an `http://` Immich URL is accepted (otherwise only `https://`) |
+| `SMA_INSECURE_HTTP` | `false` | local testing without TLS only: no `Secure` cookie flag, no HSTS, and an `http://` Immich URL is accepted (otherwise only `https://`) |
 
 Everything else (Immich URL and key, bot ACI, admin password, profile name,
 username) is set in the web UI and stored in SQLite. On first start the log

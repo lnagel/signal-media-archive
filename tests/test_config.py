@@ -20,7 +20,7 @@ def test_defaults() -> None:
 def test_overrides() -> None:
     c = load(
         {
-            "SMA_DATA_DIR": "/srv/x",
+            "SMA_DATA_DIR": "/var/lib/sma-test",
             "SMA_SIGNAL_API": "http://localhost:9000/",
             "SMA_HOST": "127.0.0.1",
             "SMA_PORT": "8123",
@@ -29,7 +29,7 @@ def test_overrides() -> None:
         }
     )
     assert c == Config(
-        Path("/srv/x"), "http://localhost:9000", "127.0.0.1", 8123, True, "172.30.0.0/24"
+        Path("/var/lib/sma-test"), "http://localhost:9000", "127.0.0.1", 8123, True, "172.30.0.0/24"
     )
 
 
