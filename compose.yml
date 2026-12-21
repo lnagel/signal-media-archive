@@ -41,7 +41,8 @@ services:
     healthcheck:
       test: ["CMD", "python", "-m", "sma", "health"]
       interval: 60s
-    depends_on: [signal-api]
+    depends_on:
+      signal-api: {condition: service_healthy}
     networks: [signal-internal, sma-edge]
     labels:
       traefik.enable: "true"

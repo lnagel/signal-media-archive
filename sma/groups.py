@@ -13,7 +13,7 @@ import asyncio
 import logging
 
 from sma.immich_client import ImmichClient, owner_id
-from sma.signal_client import SignalClient
+from sma.signal_client import SignalClient, log_failure
 from sma.store import ADMIN_TRANSITIONS, Group, GroupState, InvalidTransition, Setting, Store
 
 log = logging.getLogger(__name__)
@@ -59,8 +59,8 @@ class Groups:
         """The action itself succeeded; a failed follow-up sync is only logged."""
         try:
             await self.sync()
-        except Exception:
-            log.exception("groups: sync after admin action failed")
+        except Exception as e:
+            log_failure(log, "groups: sync after admin action", e)
 
     def _group(self, group_id: str, to: GroupState) -> Group:
         """The group, after checking ``to`` is allowed, before any network call."""

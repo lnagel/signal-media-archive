@@ -3,6 +3,9 @@
 Per envelope: record its arrival, ``route()`` it, enqueue its jobs in one short
 transaction (I2), and only after the commit delete dropped attachments, run
 ``groups.sync()`` if asked and wake the uploader. Never crashes on a bad frame.
+
+While signal-api is down, the first failed connect is a WARNING and repeats of
+the same failure are DEBUG; ``receive: connected`` says when it is back.
 """
 
 import asyncio
@@ -15,7 +18,7 @@ from httpx2.websockets import AsyncWebSocketSession, WebSocketInvalidTypeReceive
 
 from sma import trace
 from sma.route import route
-from sma.signal_client import SignalClient
+from sma.signal_client import SignalClient, log_failure, unreachable
 from sma.store import Store
 
 log = logging.getLogger(__name__)
@@ -38,6 +41,7 @@ class Receiver:
         wake_uploader: Callable[[], None],
         backoff_initial_s: float = BACKOFF_INITIAL_S,
         backoff_max_s: float = BACKOFF_MAX_S,
+        sync_on_connect: bool = False,
     ) -> None:
         self._signal = signal
         self._store = store
@@ -46,6 +50,8 @@ class Receiver:
         self._wake_uploader = wake_uploader
         self._backoff_initial_s = backoff_initial_s
         self._backoff_max_s = backoff_max_s
+        # The startup groups.sync() failed: sync once connected (until it succeeds).
+        self._sync_on_connect = sync_on_connect
         self._stopping = asyncio.Event()
 
     def stop(self) -> None:
@@ -55,16 +61,32 @@ class Receiver:
     async def run(self) -> None:
         """Receive until ``stop()``, reconnecting with capped exponential backoff."""
         delay = self._backoff_initial_s
+        failures = 0  # consecutive, since the last successful connect
+        last = ""  # the last failure logged, to log its repeats at DEBUG only
         while not self._stopping.is_set():
             try:
                 async with self._signal.receive(self._aci) as ws:
-                    log.info("receive: connected")
+                    if failures:
+                        log.info("receive: connected after %d failed attempt(s)", failures)
+                    else:
+                        log.info("receive: connected")
+                    failures, last = 0, ""
+                    if self._sync_on_connect:
+                        self._sync_on_connect = not await self._sync("receive: groups.sync()")
                     while (text := await self._next_text(ws)) is not None:
                         delay = self._backoff_initial_s
                         await self.handle_frame(text)
             except Exception as e:
                 if not self._stopping.is_set():
-                    log.warning("receive: connection lost (%r), retrying in %.0f s", e, delay)
+                    failures += 1
+                    what = (
+                        f"signal-api not reachable ({type(e).__name__})"
+                        if unreachable(e)
+                        else f"connection lost ({e!r})"
+                    )
+                    level = logging.DEBUG if what == last else logging.WARNING
+                    log.log(level, "receive: %s; retrying in %.0f s", what, delay)
+                    last = what
             if self._stopping.is_set():
                 break
             with contextlib.suppress(TimeoutError):
@@ -143,7 +165,13 @@ class Receiver:
 
         if decision.sync:
             log.debug("receive: running groups.sync()")
-            try:
-                await self._sync_groups()
-            except Exception:
-                log.exception("receive: groups.sync() failed")
+            await self._sync("receive: groups.sync()")
+
+    async def _sync(self, what: str) -> bool:
+        """``groups.sync()``; a failure is logged. True if it succeeded."""
+        try:
+            await self._sync_groups()
+        except Exception as e:
+            log_failure(log, what, e)
+            return False
+        return True

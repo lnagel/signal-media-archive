@@ -1,8 +1,10 @@
 import asyncio
+import logging
 from collections.abc import AsyncIterator, Callable
 from pathlib import Path
 from typing import Any
 
+import httpx2
 import pytest
 
 from sma.receiver import Receiver
@@ -189,7 +191,10 @@ async def test_reconnects_after_server_drop(h: Harness) -> None:
     await until(lambda: h.jobs() == ["after"])
 
 
-async def test_reconnects_when_server_is_down_at_first(tmp_path: Path) -> None:
+async def test_reconnects_when_server_is_down_at_first(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.DEBUG, logger="sma.receiver")
     store = Store(tmp_path / "sma.sqlite3")
     signal = SignalClient("http://127.0.0.1:1")  # nothing listens there
     receiver = Receiver(
@@ -208,6 +213,58 @@ async def test_reconnects_when_server_is_down_at_first(tmp_path: Path) -> None:
     await asyncio.wait_for(task, 2)
     await signal.aclose()
     store.close()
+    failures = [r for r in caplog.records if "not reachable" in r.getMessage()]
+    assert len(failures) > 2
+    assert all(r.exc_info is None for r in failures)  # one line each, no traceback
+    assert [r.levelno for r in failures] == [logging.WARNING] + [logging.DEBUG] * (
+        len(failures) - 1
+    )
+    assert failures[0].getMessage().startswith("receive: signal-api not reachable (ConnectError)")
+
+
+async def test_recovery_logs_connected_and_syncs_if_startup_sync_failed(
+    h: Harness, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="sma.receiver")
+    attempts = 0
+    original = h.signal.receive
+
+    def flaky(aci: str) -> Any:
+        nonlocal attempts
+        attempts += 1
+        if attempts <= 3:
+            raise httpx2.ConnectError("All connection attempts failed")
+        return original(aci)
+
+    h.signal.receive = flaky  # type: ignore[method-assign]
+    receiver = Receiver(
+        h.signal,
+        h.store,
+        ACI,
+        sync_groups=h.sync,
+        wake_uploader=h.wake.set,
+        backoff_initial_s=0.01,
+        backoff_max_s=0.02,
+        sync_on_connect=True,
+    )
+    h.task = asyncio.create_task(receiver.run())
+    await until(lambda: h.syncs == 1)
+    assert len(h.fake.connections) == 1
+    assert "receive: connected after 3 failed attempt(s)" in caplog.messages
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1  # the repeats were DEBUG
+
+    h.fake.send(CLOSE)  # a reconnect doesn't sync again once the sync succeeded
+    await until(lambda: len(h.fake.connections) == 2)
+    await asyncio.sleep(0.05)
+    assert h.syncs == 1
+
+
+async def test_no_sync_on_connect_by_default(h: Harness) -> None:
+    h.start()
+    await until(lambda: len(h.fake.connections) == 1)
+    await asyncio.sleep(0.05)
+    assert h.syncs == 0
 
 
 async def test_update_envelope_triggers_sync(h: Harness) -> None:

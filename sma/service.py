@@ -5,6 +5,8 @@
 - **receiver** and **uploader** start once settings hold the bot ACI and the
   Immich URL and key; until then the service waits for ``settings_changed()``.
   Before they start: ``groups.sync()`` and the orphan cleanup (startup work).
+  signal-api not reachable yet: one warning each, and the receiver runs
+  ``groups.sync()`` once it connects.
 - **Settings changed** after start (Immich URL/key on Status): the workers
   stop in the same order as on SIGTERM and start again with new clients. The
   old receiver is gone before the new one subscribes (I9).
@@ -25,7 +27,7 @@ from sma.groups import Groups
 from sma.immich_client import ImmichClient
 from sma.orphans import cleanup
 from sma.receiver import Receiver
-from sma.signal_client import SignalClient
+from sma.signal_client import SignalClient, log_failure
 from sma.store import Setting, Store
 from sma.uploader import Uploader
 from sma.web import make_server
@@ -111,26 +113,35 @@ class Service:
             await self._settings_changed.wait()
         return None
 
-    async def _startup(self, groups: Groups) -> None:
+    async def _startup(self, groups: Groups) -> bool:
+        """Startup work; False if ``groups.sync()`` failed (the receiver syncs on connect)."""
+        synced = True
         try:
             await groups.sync()
-        except Exception:
-            log.exception("startup: groups.sync() failed")
+        except Exception as e:
+            log_failure(log, "startup: groups.sync()", e)
+            synced = False
         try:
             await cleanup(self.signal, self.store)
-        except Exception:
-            log.exception("startup: orphan cleanup failed")
+        except Exception as e:
+            log_failure(log, "startup: orphan cleanup", e)
+        return synced
 
     async def _run_workers(self, aci: str, immich_url: str, immich_key: str) -> bool:
         """Run receiver + uploader until stop (False) or ``settings_changed()`` (True)."""
         self.immich = immich = ImmichClient(immich_url, immich_key)
         self.groups = groups = Groups(self.signal, immich, self.store, aci)
         self.uploader = uploader = Uploader(self.signal, immich, self.store, aci)
-        receiver = Receiver(
-            self.signal, self.store, aci, sync_groups=groups.sync, wake_uploader=uploader.wake
-        )
         try:
-            await self._startup(groups)
+            synced = await self._startup(groups)
+            receiver = Receiver(
+                self.signal,
+                self.store,
+                aci,
+                sync_groups=groups.sync,
+                wake_uploader=uploader.wake,
+                sync_on_connect=not synced,
+            )
             receiving = asyncio.create_task(receiver.run())
             uploading = asyncio.create_task(uploader.run())
             # stop() sets _settings_changed too, so this also wakes on SIGTERM.

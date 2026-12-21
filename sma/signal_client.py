@@ -6,6 +6,7 @@ HTTP errors raise ``httpx2.HTTPStatusError`` unless a method documents otherwise
 """
 
 import base64
+import logging
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -20,6 +21,19 @@ from sma.store import ObservedGroup
 
 MAX_WS_MESSAGE_BYTES = 1 << 20
 TIMEOUT = httpx2.Timeout(60.0, connect=5.0)
+
+
+def unreachable(e: BaseException) -> bool:
+    """signal-api not answering at transport level (e.g. still starting): no traceback needed."""
+    return isinstance(e, httpx2.TransportError)
+
+
+def log_failure(logger: logging.Logger, what: str, e: Exception) -> None:
+    """``what`` failed: one WARNING line if signal-api isn't reachable, else with traceback."""
+    if unreachable(e):
+        logger.warning("%s skipped: signal-api not reachable (%s)", what, type(e).__name__)
+    else:
+        logger.error("%s failed", what, exc_info=e)
 
 
 def rest_group_id(internal_id: str) -> str:

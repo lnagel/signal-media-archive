@@ -1,13 +1,18 @@
 """Serve-level smoke tests: fake signal-api + fake Immich, the real task wiring."""
 
 import asyncio
+import logging
 import os
 import signal
 import sys
 from collections.abc import Callable
 from pathlib import Path
 
+import pytest
+
 from sma.config import Config
+from sma.groups import Groups
+from sma.immich_client import ImmichClient
 from sma.service import Service
 from sma.signal_client import SignalClient
 from sma.store import GroupState, JobState, Setting, Store
@@ -128,6 +133,53 @@ async def test_settings_change_restarts_workers_with_new_immich(tmp_path: Path) 
         fake.send(CLOSE)  # release the fake's handler of the first connection, too
         await signal_client.aclose()
     store.close()
+
+
+def offline_service(tmp_path: Path) -> tuple[Service, Groups]:
+    store = Store(tmp_path / "sma.sqlite3")
+    signal_client = SignalClient("http://127.0.0.1:1")  # nothing listens: signal-api starting
+    service = Service(Config(data_dir=tmp_path, host="127.0.0.1", port=0), store, signal_client)
+    groups = Groups(signal_client, ImmichClient("http://127.0.0.1:1", KEY), store, ACI)
+    return service, groups
+
+
+async def test_startup_with_signal_api_unreachable_logs_one_line_each(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    service, groups = offline_service(tmp_path)
+    assert await service._startup(groups) is False  # the receiver syncs once connected
+    assert [(r.levelno, r.getMessage(), r.exc_info) for r in caplog.records] == [
+        (
+            logging.WARNING,
+            "startup: groups.sync() skipped: signal-api not reachable (ConnectError)",
+            None,
+        ),
+        (
+            logging.WARNING,
+            "startup: orphan cleanup skipped: signal-api not reachable (ConnectError)",
+            None,
+        ),
+    ]
+    await service.signal.aclose()
+    service.store.close()
+
+
+async def test_startup_unexpected_error_keeps_traceback(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    service, groups = offline_service(tmp_path)
+
+    async def boom() -> None:
+        raise RuntimeError("bug")
+
+    groups.sync = boom  # type: ignore[method-assign]
+    assert await service._startup(groups) is False
+    (record,) = [r for r in caplog.records if "groups.sync()" in r.getMessage()]
+    assert record.levelno == logging.ERROR
+    assert record.getMessage() == "startup: groups.sync() failed"
+    assert record.exc_info is not None
+    await service.signal.aclose()
+    service.store.close()
 
 
 async def test_stop_before_setup_returns(tmp_path: Path) -> None:
