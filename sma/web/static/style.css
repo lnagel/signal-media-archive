@@ -6,7 +6,7 @@ header { display: flex; flex-wrap: wrap; gap: 1rem; align-items: center; padding
 header nav { display: flex; gap: .9rem; align-items: center; }
 header a { color: #cfe3ff; text-decoration: none; }
 header a:hover { text-decoration: underline; }
-main { max-width: 72rem; padding: 1rem 1.2rem 3rem; }
+main { max-width: none; padding: 1rem 1.2rem 3rem; }
 h1 { font-size: 1.4rem; margin: .4rem 0 1rem; }
 h2 { font-size: 1.1rem; margin: 1.8rem 0 .6rem; }
 table { border-collapse: collapse; width: 100%; background: #fff; }
@@ -26,3 +26,18 @@ button.danger { background: #b42318; border-color: #b42318; }
 .ok { color: #1a7f37; font-weight: 600; }
 .bad { color: #b42318; font-weight: 600; }
 .copyable { user-select: all; overflow-wrap: anywhere; }
+.muted { color: #8a96a3; }
+button.secondary { background: #fff; color: #1d2329; border-color: #b8bec6; }
+/* Wide action tables (Groups, Inbox): scroll sideways instead of reflowing. */
+.scroll { overflow-x: auto; }
+.scroll td { vertical-align: middle; }
+.nowrap { white-space: nowrap; }
+.ctl { display: flex; gap: .4rem; align-items: center; flex-wrap: nowrap; }
+.ctl select { min-width: 14rem; }
+.badge { display: inline-block; white-space: nowrap; font-size: .82rem; padding: .05rem .45rem;
+  border-radius: 999px; background: #eef0f3; margin: 0 .2rem .15rem 0; }
+.badge.done { background: #e7f6ec; color: #1a7f37; }
+.badge.pending { background: #e8f0fe; color: #1d4ed8; }
+.badge.held { background: #fff4d6; color: #8a5a00; font-weight: 600; }
+.badge.failed { background: #fdecea; color: #b42318; font-weight: 600; }
+.badge.dismissed, .badge.trashed { background: #f2f2f2; color: #5b636b; }

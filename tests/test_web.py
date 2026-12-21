@@ -16,7 +16,7 @@ from sma.groups import Groups
 from sma.immich_client import ImmichClient
 from sma.service import Service
 from sma.signal_client import SignalClient
-from sma.store import GroupState, JobState, NewJob, Setting, Store
+from sma.store import GroupState, JobState, NewJob, ObservedGroup, Setting, Store
 from sma.uploader import Uploader
 from sma.web import create_app
 from sma.web.app import NEW_ALBUM, Web, _immich_url_error
@@ -685,6 +685,85 @@ async def test_invalid_transition_is_reported(admin: Harness) -> None:
     assert "Not done" in (await h.client.get("/groups")).text
     await h.post("/groups/pause", {"group_id": "group.nope"}, page="/groups")
     assert "no such group" in (await h.client.get("/groups")).text
+
+
+def seed_layout(h: Harness) -> None:
+    """Four approved groups (active, active, paused with a held job, left) and one
+    in review, with jobs in several states; also used to screenshot the layout."""
+    t0 = 1766295360000  # 2025-12-21 05:36 UTC
+    names = {"UGVyZQ": "Pere", "U01B": "SMA Test", "U2VnYQ": "Segasummasuvila", "U01BMg": "SMA2"}
+    review = {"RXhhbXBsZQ": "Example family group"}
+    h.store.sync_groups(
+        [ObservedGroup(f"group.{i}", i, n, 7, True) for i, n in (names | review).items()], now=t0
+    )
+    albums = {i: h.immich.add_album(n) for i, n in names.items()}
+    albums["U01BMg"] = albums["U01B"]  # SMA2 shared SMA Test's album
+    jobs = {"UGVyZQ": "d" * 6, "U01B": "d" * 18 + "ff", "U2VnYQ": "d" * 4 + "h", "U01BMg": "ddd"}
+    for n, (i, kinds) in enumerate(jobs.items()):
+        gid = f"group.{i}"
+        h.store.transition_group(gid, GroupState.ACTIVE, album_id=albums[i], now=t0)
+        for k, kind in enumerate(kinds):
+            h.store.enqueue([NewJob(f"{i}-{k}", gid, albums[i], SENDER, k, "image/jpeg")])
+            (job,) = [j for j in h.store.jobs([JobState.PENDING]) if j.attachment_id == f"{i}-{k}"]
+            if kind == "d":
+                h.store.mark_done(job.id, f"asset-{i}-{k}", now=t0 + n * 3_600_000)
+            elif kind == "f":
+                h.store.mark_failed(job.id, "unsupported file")
+                h.store.dismiss_job(job.id)
+            else:
+                h.store.mark_held(job.id, "album gone")
+    h.store.transition_group("group.U2VnYQ", GroupState.PAUSED)
+    h.store.transition_group("group.U01BMg", GroupState.LEFT)
+
+
+def rows(page: str) -> dict[str, str]:
+    """Table row HTML by its first cell (the group name)."""
+    return {
+        m.group(1): m.group(0) for m in re.finditer(r"<tr>\s*<td>([^<]+)</td>.*?</tr>", page, re.S)
+    }
+
+
+async def test_groups_layout_controls_per_state(admin: Harness) -> None:
+    h = admin
+    seed_layout(h)
+    page = (await h.client.get("/groups")).text
+    r = rows(page)
+    assert set(r) == {"Pere", "SMA Test", "Segasummasuvila", "SMA2"}
+    for name in ("Pere", "SMA Test"):
+        assert "/groups/pause" in r[name]
+        assert "/groups/resume" not in r[name]
+    assert "/groups/resume" in r["Segasummasuvila"]
+    assert "/groups/pause" not in r["Segasummasuvila"]
+    for name in ("Pere", "SMA Test", "Segasummasuvila"):
+        assert 'action="/groups/album"' in r[name]
+        assert "/groups/leave" in r[name]
+    assert 'class="bad">album unavailable' in r["Segasummasuvila"]
+    left = r["SMA2"]
+    assert "<form" not in left
+    assert "SMA Test" in left  # album name as plain text
+    assert '<span class="badge done">done 18</span>' in r["SMA Test"]
+    assert '<span class="badge dismissed">dismissed 2</span>' in r["SMA Test"]
+    assert '<span class="badge held">held 1</span>' in r["Segasummasuvila"]
+    assert "Last upload (UTC)" in page
+    assert '<td class="nowrap">2025-12-21 05:36</td>' in r["Pere"]
+    assert " UTC</td>" not in page
+
+
+async def test_inbox_layout_controls(admin: Harness) -> None:
+    h = admin
+    seed_layout(h)
+    page = (await h.client.get("/inbox")).text
+    r = rows(page)
+    assert set(r) == {"Example family group"}
+    row = r["Example family group"]
+    assert 'action="/groups/approve"' in row
+    assert ">Approve</button>" in row
+    assert 'action="/groups/decline"' in row
+    assert ">Decline</button>" in row
+    assert '<button class="secondary">Refresh</button>' in page
+    assert "First seen (UTC)" in page
+    assert '<td class="nowrap">2025-12-21 05:36</td>' in row
+    assert " UTC</td>" not in page
 
 
 # -- activity -----------------------------------------------------------------------

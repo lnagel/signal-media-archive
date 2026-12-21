@@ -65,10 +65,12 @@ HSTS = "max-age=31536000; includeSubDomains"
 templates = Jinja2Templates(directory=HERE / "templates")
 
 
-def _fmt_time(ms: int | None) -> str:
+def _fmt_time(ms: int | None, suffix: bool = True) -> str:
+    """UTC minute; ``suffix=False`` drops " UTC" where the column header says it."""
     if ms is None:
         return "never"
-    return dt.datetime.fromtimestamp(ms / 1000, tz=dt.UTC).strftime("%Y-%m-%d %H:%M UTC")
+    fmt = "%Y-%m-%d %H:%M UTC" if suffix else "%Y-%m-%d %H:%M"
+    return dt.datetime.fromtimestamp(ms / 1000, tz=dt.UTC).strftime(fmt)
 
 
 templates.env.filters["time"] = _fmt_time
