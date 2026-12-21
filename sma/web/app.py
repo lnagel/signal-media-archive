@@ -28,7 +28,7 @@ from sma.groups import Groups
 from sma.health import problems
 from sma.immich_client import Album, ImmichClient, key_user_id, writable_albums
 from sma.orphans import delete_orphan, list_orphans
-from sma.store import Group, GroupState, InvalidTransition, JobState, Setting
+from sma.store import Group, GroupState, InvalidTransition, JobState, Setting, Store
 from sma.uploader import describe_error
 from sma.web.session import (
     COOKIE,
@@ -37,6 +37,7 @@ from sma.web.session import (
     Session,
     Sessions,
     hash_password,
+    hash_token,
     new_token,
     tokens_equal,
     verify_password,
@@ -72,8 +73,20 @@ def _fmt_time(ms: int | None) -> str:
 templates.env.filters["time"] = _fmt_time
 
 
+def issue_setup_token(store: Store) -> str:
+    """A new one-time setup token; only its hash is stored (replacing any older one)."""
+    token = new_token()
+    store.set_setting(Setting.SETUP_TOKEN_HASH, hash_token(token))
+    return token
+
+
 class Web:
-    """State of the web task: the service, sessions and the setup token."""
+    """State of the web task: the service and sessions.
+
+    Whether setup is needed is read from SQLite on every request (no admin
+    password hash), so ``python -m sma reset-password`` in another process
+    takes effect without a restart.
+    """
 
     def __init__(self, service: Service) -> None:
         self.service = service
@@ -83,9 +96,9 @@ class Web:
             key = new_token()
             store.set_setting(Setting.SESSION_KEY, key)
         self.sessions = Sessions(key)
-        self.setup_token: str | None = None
+        self.setup_token: str | None = None  # the token this process logged, if any
         if store.get_setting(Setting.ADMIN_PASSWORD_HASH) is None:
-            self.setup_token = new_token()
+            self.setup_token = issue_setup_token(store)
             log.warning(
                 "setup: one-time setup token (enter it in the web UI): %s", self.setup_token
             )
@@ -130,9 +143,14 @@ def _back(request: Request, url: str, message: str, *, error: bool = False) -> R
     return RedirectResponse(url, status_code=303)
 
 
+def _needs_setup(web: Web) -> bool:
+    """No admin password: first run, or after ``python -m sma reset-password``."""
+    return web.service.store.get_setting(Setting.ADMIN_PASSWORD_HASH) is None
+
+
 def _require_admin(request: Request) -> Web:
     web = _web(request)
-    if web.setup_token is not None:
+    if _needs_setup(web):
         raise Redirect("/setup")
     if not _session(request).is_admin:
         raise Redirect("/login")
@@ -307,33 +325,54 @@ def _setup_routes(app: FastAPI) -> None:
 
     @app.get("/setup")
     async def setup_page(request: Request) -> Response:
-        if _web(request).setup_token is None:
+        web = _web(request)
+        if not _needs_setup(web):
             return RedirectResponse("/login", status_code=303)
-        return _render(request, "setup.html", values={})
+        return _render(request, "setup.html", values={}, reset=web.service.store.setup_complete())
 
     @app.post("/setup")
     async def setup(request: Request) -> Response:
         web = _web(request)
         form = await _form(request)
-        if web.setup_token is None:
+        if not _needs_setup(web):
             return RedirectResponse("/login", status_code=303)
         store = web.service.store
+        reset = store.setup_complete()  # only the password is missing
         values = {k: _field(form, k) for k in ("immich_url", "bot_aci")}
 
         def fail(error: str, status: int = 400) -> Response:
-            return _render(request, "setup.html", status, error=error, values=values)
+            return _render(request, "setup.html", status, error=error, values=values, reset=reset)
+
+        def locked() -> Response:
+            return fail("Too many failed attempts. Try again in 15 minutes.", 429)
+
+        def wrong_token() -> Response:
+            now_locked = store.record_login_failure()
+            store.audit("anonymous", "setup_failed", f"wrong setup token from {_client(request)}")
+            return locked() if now_locked else fail("Wrong setup token.", 403)
 
         if store.login_locked():
-            return fail("Too many failed attempts. Try again in 15 minutes.", 429)
-        if not tokens_equal(_field(form, "token"), web.setup_token):
-            store.record_login_failure()
-            store.audit("anonymous", "setup_failed", f"wrong setup token from {_client(request)}")
-            return fail("Wrong setup token (see `docker compose logs sma`).", 403)
+            return locked()
+        token_hash = hash_token(_field(form, "token"))
+        if not tokens_equal(token_hash, store.get_setting(Setting.SETUP_TOKEN_HASH) or ""):
+            return wrong_token()
         password = _field(form, "password", strip=False)
         if len(password) < MIN_PASSWORD_LEN:
             return fail(f"The password needs at least {MIN_PASSWORD_LEN} characters.")
         if password != _field(form, "password_confirm", strip=False):
             return fail("The passwords don't match.")
+        password_hash = {Setting.ADMIN_PASSWORD_HASH: hash_password(password)}
+
+        if reset:  # every other setting stays as it is; the workers keep running
+            if not store.use_setup_token(token_hash, password_hash):
+                return wrong_token()
+            store.reset_login_failures()
+            store.audit(ACTOR, "password_set", f"from {_client(request)}")
+            web.setup_token = None
+            _session(request).login()
+            log.info("setup: new admin password set")
+            return _back(request, "/status", "New admin password set.")
+
         try:
             aci = normalize_aci(values["bot_aci"])
         except ValueError:
@@ -346,10 +385,9 @@ def _setup_routes(app: FastAPI) -> None:
         if error := await _test_immich(url, key):
             return fail(f"Immich test (GET /api/albums) failed: {error}")
 
-        store.set_setting(Setting.IMMICH_URL, url)
-        store.set_setting(Setting.IMMICH_KEY, key)
-        store.set_setting(Setting.BOT_ACI, aci)
-        store.set_setting(Setting.ADMIN_PASSWORD_HASH, hash_password(password))
+        settings = {Setting.IMMICH_URL: url, Setting.IMMICH_KEY: key, Setting.BOT_ACI: aci}
+        if not store.use_setup_token(token_hash, settings | password_hash):
+            return wrong_token()
         store.reset_login_failures()
         store.audit(ACTOR, "setup", f"immich_url={url} bot_aci={aci}")
         web.setup_token = None
@@ -361,7 +399,7 @@ def _setup_routes(app: FastAPI) -> None:
     @app.get("/login")
     async def login_page(request: Request) -> Response:
         web = _web(request)
-        if web.setup_token is not None:
+        if _needs_setup(web):
             return RedirectResponse("/setup", status_code=303)
         if _session(request).is_admin:
             return RedirectResponse("/status", status_code=303)
@@ -373,7 +411,7 @@ def _setup_routes(app: FastAPI) -> None:
         form = await _form(request)
         store = web.service.store
         stored = store.get_setting(Setting.ADMIN_PASSWORD_HASH)
-        if web.setup_token is not None or stored is None:
+        if stored is None:
             return RedirectResponse("/setup", status_code=303)
         if store.login_locked():
             return _render(request, "login.html", 429, locked=True)

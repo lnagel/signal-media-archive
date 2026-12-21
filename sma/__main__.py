@@ -1,4 +1,4 @@
-"""Entry point: ``python -m sma {serve,health}``."""
+"""Entry point: ``python -m sma {serve,health,reset-password}``."""
 
 import argparse
 import asyncio
@@ -10,6 +10,7 @@ from sma.health import problems
 from sma.service import serve as run_service
 from sma.signal_client import SignalClient
 from sma.store import Store
+from sma.web.session import hash_token, new_token
 
 HEALTH_TIMEOUT_S = 10.0
 
@@ -44,7 +45,31 @@ def health() -> int:
     return 1 if found else 0
 
 
-COMMANDS = {"serve": serve, "health": health}
+def reset_password() -> int:
+    """Delete only the admin password hash and print a new one-time setup token.
+
+    Runs as a second process next to ``serve`` (one short write transaction);
+    the running web UI then redirects to the setup page, which asks only for
+    the token and a new password.
+    """
+    cfg = config.load()
+    if not cfg.db_path.exists():
+        print("Setup was never completed: nothing to reset.", file=sys.stderr)
+        return 1
+    store = Store(cfg.db_path)
+    try:
+        token = new_token()
+        if not store.reset_admin_password(hash_token(token)):
+            print("Setup was never completed: nothing to reset.", file=sys.stderr)
+            return 1
+    finally:
+        store.close()
+    print(token)
+    print("Open the admin UI and enter this token to set a new password.")
+    return 0
+
+
+COMMANDS = {"serve": serve, "health": health, "reset-password": reset_password}
 
 
 def main(argv: list[str] | None = None) -> int:

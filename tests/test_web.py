@@ -2,6 +2,7 @@
 
 import logging
 import re
+import sqlite3
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
@@ -9,6 +10,7 @@ from typing import Any
 import httpx2
 import pytest
 
+from sma.__main__ import main
 from sma.config import Config
 from sma.groups import Groups
 from sma.immich_client import ImmichClient
@@ -18,7 +20,7 @@ from sma.store import GroupState, JobState, NewJob, Setting, Store
 from sma.uploader import Uploader
 from sma.web import create_app
 from sma.web.app import NEW_ALBUM, Web, _immich_url_error
-from sma.web.session import COOKIE
+from sma.web.session import COOKIE, hash_token
 from tests.fake_immich import KEY, ME, OTHER, FakeImmich, running_immich
 from tests.fake_signal_api import FakeSignalApi, running_fake
 
@@ -99,6 +101,9 @@ class Harness:
         r = await self.client.post("/setup", data=self.setup_form(await self.csrf("/setup")))
         assert r.status_code == 303, r.text
         self.start_workers()
+
+    def audit_log_entry(self, action: str) -> Any:
+        return next(a for a in self.store.audit_log() if a.action == action)
 
     def audit_actions(self) -> list[str]:
         return [a.action for a in self.store.audit_log()]
@@ -193,6 +198,152 @@ async def test_setup_token_is_logged_on_first_start(
     assert token in caplog.text
     assert store.get_setting(Setting.SESSION_KEY)  # signing key stored in settings
     store.close()
+
+
+def test_setup_token_is_stored_hashed(tmp_path: Path) -> None:
+    store = Store(tmp_path / "sma.sqlite3")
+    app = create_app(Service(Config(data_dir=tmp_path), store, SignalClient("http://x")))
+    token = app.state.web.setup_token
+    assert store.get_setting(Setting.SETUP_TOKEN_HASH) == hash_token(token)
+    assert token not in str(store._db.execute("SELECT * FROM settings").fetchall())
+    store.close()
+
+
+# -- reset-password ------------------------------------------------------------------
+
+RESET_KEYS = (Setting.ADMIN_PASSWORD_HASH, Setting.SETUP_TOKEN_HASH)
+
+
+def snapshot(path: Path) -> dict[str, list[tuple[Any, ...]]]:
+    """Every settings row except the password/token keys, all groups and jobs."""
+    con = sqlite3.connect(path)
+    try:
+        return {
+            "settings": con.execute(
+                "SELECT * FROM settings WHERE key NOT IN (?, ?) ORDER BY key", RESET_KEYS
+            ).fetchall(),
+            "groups": con.execute("SELECT * FROM groups ORDER BY id").fetchall(),
+            "jobs": con.execute("SELECT * FROM jobs ORDER BY id").fetchall(),
+        }
+    finally:
+        con.close()
+
+
+def reset_password(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> str:
+    """``python -m sma reset-password`` (its own Store connection); returns the token."""
+    monkeypatch.setenv("SMA_DATA_DIR", str(tmp_path))
+    capsys.readouterr()
+    assert main(["reset-password"]) == 0
+    token, instruction = capsys.readouterr().out.splitlines()
+    assert "enter this token to set a new password" in instruction
+    return token
+
+
+async def test_reset_password_resets_only_the_password(
+    admin: Harness,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    h = admin
+    album = h.immich.add_album("Family")
+    await h.post("/inbox/refresh", {}, page="/inbox")
+    await h.post("/groups/approve", {"group_id": GID, "album": album}, page="/inbox")
+    h.store.enqueue([NewJob("p1", GID, album, SENDER, 1, "image/jpeg")])
+    for key, value in ((Setting.PROFILE_NAME, "Archive"), (Setting.USERNAME, "archive.01")):
+        h.store.set_setting(key, value)
+    h.store.set_setting(Setting.USERNAME_LINK, "https://signal.me/#eu/x")
+    h.store.set_setting(Setting.IMMICH_USER_ID, ME)
+    h.service._settings_changed.clear()
+    old_hash = h.store.get_setting(Setting.ADMIN_PASSWORD_HASH)
+    before = snapshot(tmp_path / "sma.sqlite3")
+    assert len(before["groups"]) == 1
+    assert len(before["jobs"]) == 1
+
+    token = reset_password(tmp_path, monkeypatch, capsys)
+    assert h.store.get_setting(Setting.ADMIN_PASSWORD_HASH) is None
+    assert h.store.get_setting(Setting.SETUP_TOKEN_HASH) == hash_token(token)
+    assert h.audit_log_entry("password_reset").actor == "cli"
+    assert snapshot(tmp_path / "sma.sqlite3") == before
+
+    # The running app sees it at once: the logged-in session lands on setup.
+    for path in ("/status", "/groups", "/login"):
+        assert (await h.client.get(path)).headers["location"] == "/setup", path
+    page = (await h.client.get("/setup")).text
+    assert "Set a new admin password" in page
+    for absent in ("immich_url", "immich_key", "bot_aci"):
+        assert absent not in page
+    csrf = csrf_of(page)
+
+    def form(**override: str) -> dict[str, str]:
+        base = {"token": token, "password": "new password 123", "password_confirm": ""}
+        base["password_confirm"] = override.get("password", base["password"])
+        return {"csrf": csrf} | base | override
+
+    r = await h.client.post("/setup", data=form(token="nope"))
+    assert r.status_code == 403
+    assert h.store._db.execute("SELECT login_failures FROM runtime").fetchone()[0] == 1
+    r = await h.client.post("/setup", data=form(password="short", password_confirm="short"))
+    assert r.status_code == 400
+    # Extra first-run fields are ignored in reset mode.
+    r = await h.client.post("/setup", data=form(immich_url="https://evil.test", bot_aci=SENDER))
+    assert (r.status_code, r.headers["location"]) == (303, "/status")
+    new_hash = h.store.get_setting(Setting.ADMIN_PASSWORD_HASH) or ""
+    assert new_hash.startswith("$argon2")
+    assert new_hash != old_hash
+    assert h.store.get_setting(Setting.SETUP_TOKEN_HASH) is None  # consumed
+    assert h.audit_actions()[0] == "password_set"
+    assert snapshot(tmp_path / "sma.sqlite3") == before
+    assert not h.service._settings_changed.is_set()
+    assert (await h.client.get("/status")).status_code == 200
+
+    # The token works once: setup is closed again; the new password logs in.
+    r = await h.client.post("/setup", data=form(csrf=await h.csrf()))  # login rotated CSRF
+    assert r.headers["location"] == "/login"
+    await h.client.post("/logout", data={"csrf": await h.csrf()})
+    r = await h.client.post(
+        "/login", data={"csrf": await h.csrf("/login"), "password": "new password 123"}
+    )
+    assert (r.status_code, r.headers["location"]) == (303, "/status")
+
+
+async def test_existing_session_survives_a_reset(
+    admin: Harness,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    h = admin
+    other = h.new_client("http")
+    other.cookies = h.client.cookies  # a second browser, logged in before the reset
+    token = reset_password(tmp_path, monkeypatch, capsys)
+    assert (await other.get("/status")).headers["location"] == "/setup"
+    data = {"csrf": await h.csrf("/setup"), "token": token}
+    data |= {"password": "new password 123", "password_confirm": "new password 123"}
+    assert (await h.client.post("/setup", data=data)).status_code == 303
+    assert (await other.get("/status")).status_code == 200  # signing key unchanged
+    await other.aclose()
+
+
+async def test_wrong_reset_tokens_lock_out(
+    admin: Harness,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    h = admin
+    token = reset_password(tmp_path, monkeypatch, capsys)
+    csrf = await h.csrf("/setup")
+    data = {"csrf": csrf, "password": "new password 123", "password_confirm": "new password 123"}
+    for _ in range(4):
+        assert (await h.client.post("/setup", data=data | {"token": "x"})).status_code == 403
+    assert (await h.client.post("/setup", data=data | {"token": "x"})).status_code == 429
+    r = await h.client.post("/setup", data=data | {"token": token})
+    assert r.status_code == 429  # even the right token, while locked
+    assert h.store.get_setting(Setting.ADMIN_PASSWORD_HASH) is None
+    assert h.audit_actions().count("setup_failed") == 5
 
 
 # -- login, sessions, CSRF, headers ----------------------------------------------------

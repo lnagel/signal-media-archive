@@ -11,6 +11,8 @@ Rules:
 - Times are integer Unix milliseconds (``now_ms()``), like Signal timestamps.
   Methods take an optional ``now`` so tests can fix the clock.
 - Use one ``Store`` from the event-loop thread.
+- The one sanctioned out-of-process write is ``python -m sma reset-password``
+  (``Store.reset_admin_password``): one short transaction while ``serve`` runs.
 """
 
 import sqlite3
@@ -46,6 +48,12 @@ class Setting(StrEnum):
     # The Immich user the API key belongs to, learned from albums (see
     # ``immich_client.key_user_id``). Cleared when the Immich URL or key changes.
     IMMICH_USER_ID = "immich_user_id"
+    # sha256 of the one-time setup token; deleted when the token is used.
+    SETUP_TOKEN_HASH = "setup_token_hash"  # noqa: S105 - a key name
+
+
+# Present once first-run setup is complete (the admin password aside).
+SETUP_SETTINGS = (Setting.IMMICH_URL, Setting.IMMICH_KEY, Setting.BOT_ACI)
 
 
 class GroupState(StrEnum):
@@ -477,6 +485,56 @@ class Store:
     def delete_setting(self, key: Setting) -> None:
         with self._tx() as db:
             db.execute("DELETE FROM settings WHERE key = ?", (key,))
+
+    def setup_complete(self) -> bool:
+        """Immich URL + key and bot ACI are set (the admin password may be missing)."""
+        return all(self.get_setting(k) for k in SETUP_SETTINGS)
+
+    def use_setup_token(self, token_hash: str, settings: dict[Setting, str]) -> bool:
+        """Consume the setup token and save ``settings`` in one transaction.
+
+        Returns False (and changes nothing) if ``token_hash`` isn't the stored
+        token hash, e.g. because a concurrent request used it first.
+        """
+        with self._tx() as db:
+            used = db.execute(
+                "DELETE FROM settings WHERE key = ? AND value = ?",
+                (Setting.SETUP_TOKEN_HASH, token_hash),
+            ).rowcount
+            if not used:
+                return False
+            db.executemany(
+                "INSERT INTO settings (key, value) VALUES (?, ?)"
+                " ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                settings.items(),
+            )
+            return True
+
+    def reset_admin_password(self, token_hash: str, *, now: int | None = None) -> bool:
+        """Delete only the admin password hash and store a new setup token hash.
+
+        Returns False (and changes nothing) if setup was never completed.
+        """
+        t = now_ms() if now is None else now
+        with self._tx() as db:
+            keys = ", ".join("?" * len(SETUP_SETTINGS))
+            done = db.execute(
+                f"SELECT count(*) FROM settings WHERE key IN ({keys}) AND value != ''",  # noqa: S608
+                SETUP_SETTINGS,
+            ).fetchone()[0]
+            if done != len(SETUP_SETTINGS):
+                return False
+            db.execute("DELETE FROM settings WHERE key = ?", (Setting.ADMIN_PASSWORD_HASH,))
+            db.execute(
+                "INSERT INTO settings (key, value) VALUES (?, ?)"
+                " ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+                (Setting.SETUP_TOKEN_HASH, token_hash),
+            )
+            db.execute(
+                "INSERT INTO audit_log (at, actor, action, detail) VALUES (?, ?, ?, ?)",
+                (t, "cli", "password_reset", "admin password deleted; new setup token"),
+            )
+            return True
 
     # -- groups -----------------------------------------------------------
 

@@ -9,6 +9,7 @@
   cookie (e.g. for a flash message) doesn't extend it.
 """
 
+import hashlib
 import hmac
 import secrets
 from dataclasses import dataclass, field
@@ -39,6 +40,11 @@ def verify_password(stored_hash: str, password: str) -> bool:
 
 def new_token() -> str:
     return secrets.token_urlsafe(32)
+
+
+def hash_token(token: str) -> str:
+    """The setup token as stored in SQLite (it's 256 random bits: sha256 suffices)."""
+    return hashlib.sha256(token.encode()).hexdigest()
 
 
 def tokens_equal(a: str, b: str) -> bool:

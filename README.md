@@ -90,6 +90,27 @@ only for held and failed. Dismiss acknowledges a `failed` job for good
 Update: `docker compose pull && docker compose up -d` (back up first when
 signal-api changes).
 
+### Forgot the admin password
+
+```bash
+docker compose exec sma python -m sma reset-password
+```
+
+It deletes only the admin password hash, stores a new one-time setup token
+(as a hash) and prints the token. Open the admin UI: every page now redirects
+to the setup page, which asks only for the token and a new password (at least
+12 characters). Nothing else changes: Immich URL and key, bot ACI, profile,
+username, groups and jobs stay, and the workers keep running. Existing browser
+sessions are **not** revoked (the session signing key is kept): they work again
+once the new password is set. Wrong tokens count toward the login lockout. If
+`sma` restarts before the password is set, a fresh token is in
+`docker compose logs sma`. The command exits 1 without changes if setup was
+never completed.
+
+This is the one sanctioned write to SQLite from a second process while
+`serve` runs: a single short `BEGIN IMMEDIATE` transaction through the normal
+`Store` (busy retry), so it cannot interleave with the service's writes.
+
 **The `signal-cli` volume is the bot's registration.** Rules:
 
 - Stop signal-api before any signal-cli command (`stop`, then
@@ -126,7 +147,7 @@ docker compose -f compose.yml -f compose.sandbox.yml down -v   # -v: drop setup 
 
 ```
 sma/
-  __main__.py      CLI: `serve`, `health`
+  __main__.py      CLI: `serve`, `health`, `reset-password`
   config.py        env config needed before the UI exists
   store.py         SQLite (WAL) schema and all DB access; the only writer
   signal_client.py signal-cli-rest-api REST + receive WebSocket
