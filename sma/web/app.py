@@ -29,6 +29,7 @@ from sma.health import problems
 from sma.immich_client import Album, ImmichClient, key_user_id, writable_albums
 from sma.orphans import delete_orphan, list_orphans
 from sma.store import Group, GroupState, InvalidTransition, JobState, Setting, Store
+from sma.trace import NO_TRACE
 from sma.uploader import describe_error
 from sma.web.session import (
     COOKIE,
@@ -100,7 +101,9 @@ class Web:
         if store.get_setting(Setting.ADMIN_PASSWORD_HASH) is None:
             self.setup_token = issue_setup_token(store)
             log.warning(
-                "setup: one-time setup token (enter it in the web UI): %s", self.setup_token
+                "setup: one-time setup token (enter it in the web UI): %s",
+                self.setup_token,
+                extra=NO_TRACE,  # stderr only, never in the debug trace
             )
 
 

@@ -13,6 +13,7 @@ from collections.abc import Awaitable, Callable
 
 from httpx2.websockets import AsyncWebSocketSession, WebSocketInvalidTypeReceived
 
+from sma import trace
 from sma.route import route
 from sma.signal_client import SignalClient
 from sma.store import Store
@@ -96,8 +97,10 @@ class Receiver:
         try:
             frame = json.loads(text)
         except ValueError:
+            trace.envelope({"raw": text})
             log.warning("receive: ignoring non-JSON frame (%d chars)", len(text))
             return
+        trace.envelope(frame)
         envelope = frame.get("envelope") if isinstance(frame, dict) else None
         if not isinstance(envelope, dict):
             log.warning("receive: ignoring frame without envelope")
@@ -109,21 +112,37 @@ class Receiver:
         except Exception:
             log.exception("receive: route() failed, envelope ignored")
             return
+        log.debug(
+            "route: %d job(s) %s; dropped %s; sync %s; %s",
+            len(decision.jobs),
+            [j.attachment_id for j in decision.jobs],
+            decision.drop_why or "none",
+            "yes" if decision.sync else "no",
+            decision.why or "-",
+        )
         # No await between route() and the commit: the album is resolved "now".
-        if decision.jobs and self._store.enqueue(decision.jobs):
-            self._wake_uploader()
+        if decision.jobs:
+            added = self._store.enqueue(decision.jobs)
+            log.debug("receive: enqueued %d of %d job(s)", added, len(decision.jobs))
+            if added:
+                self._wake_uploader()
 
         for attachment_id in decision.drop:
             # Replayed envelope, or a reused attachment id (re-sent or forwarded
             # media): an unfinished job still needs the stored file.
             if self._store.has_unfinished_job(attachment_id):
+                log.debug(
+                    "receive: dropped attachment %s kept for an unfinished job", attachment_id
+                )
                 continue
             try:
                 await self._signal.delete_attachment(attachment_id)
+                log.debug("receive: dropped attachment %s deleted", attachment_id)
             except Exception as e:
                 log.warning("receive: deleting attachment %s failed: %r", attachment_id, e)
 
         if decision.sync:
+            log.debug("receive: running groups.sync()")
             try:
                 await self._sync_groups()
             except Exception:

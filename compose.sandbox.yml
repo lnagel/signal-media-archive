@@ -22,6 +22,7 @@ services:
     environment:
       SMA_INSECURE_HTTP: "true"   # no TLS in the sandbox: no Secure cookie, no HSTS
       SMA_FORWARDED_ALLOW_IPS: ""  # no proxy in front: trust no X-Forwarded-*
+      SMA_TRACE: ${SMA_TRACE:-}    # debug trace: empty (off), redacted or full
     ports:
       - "8000:8000"
     # Deviation from I7, sandbox only: sma also joins the lab Immich's network

@@ -35,6 +35,7 @@ services:
     environment:
       # Trust X-Forwarded-* only from sma-edge, where Traefik is the only other member.
       SMA_FORWARDED_ALLOW_IPS: ${SMA_EDGE_SUBNET:-172.29.0.0/24}
+      SMA_TRACE: ${SMA_TRACE:-}                    # debug trace: empty (off), redacted or full
     volumes:
       - sma-data:/data                           # sma.sqlite3 (WAL); local disk only
     healthcheck:

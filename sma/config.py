@@ -11,6 +11,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
+from sma.trace import TraceMode
+
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"", "0", "false", "no", "off"}
 
@@ -26,6 +28,8 @@ class Config:
     # Peers whose X-Forwarded-* headers uvicorn trusts (Traefik): comma-separated
     # IPs or CIDRs. Empty (the default): no proxy headers are trusted at all.
     forwarded_allow_ips: str = ""
+    # Debug trace file under data_dir/trace (see sma.trace); None: off.
+    trace: TraceMode | None = None
 
     @property
     def db_path(self) -> Path:
@@ -39,6 +43,18 @@ def _bool(name: str, value: str) -> bool:
     if v in _FALSE:
         return False
     raise ValueError(f"{name}: expected a boolean, got {value!r}")
+
+
+def _trace(value: str) -> TraceMode | None:
+    v = value.strip().lower()
+    if not v:
+        return None
+    try:
+        return TraceMode(v)
+    except ValueError:
+        raise ValueError(
+            f"SMA_TRACE: expected 'full', 'redacted' or empty, got {value!r}"
+        ) from None
 
 
 def load(env: Mapping[str, str] = os.environ) -> Config:
@@ -56,4 +72,5 @@ def load(env: Mapping[str, str] = os.environ) -> Config:
         port=port_num,
         insecure_http=_bool("SMA_INSECURE_HTTP", env.get("SMA_INSECURE_HTTP", "")),
         forwarded_allow_ips=env.get("SMA_FORWARDED_ALLOW_IPS", "").strip(),
+        trace=_trace(env.get("SMA_TRACE", "")),
     )

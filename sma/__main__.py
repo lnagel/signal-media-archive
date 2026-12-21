@@ -5,7 +5,7 @@ import asyncio
 import logging
 import sys
 
-from sma import config
+from sma import config, trace
 from sma.health import problems
 from sma.service import serve as run_service
 from sma.signal_client import SignalClient
@@ -14,10 +14,20 @@ from sma.web.session import hash_token, new_token
 
 HEALTH_TIMEOUT_S = 10.0
 
+log = logging.getLogger("sma")
+
 
 def serve() -> int:
     """Run the service (receiver, uploader, groups, web)."""
-    return asyncio.run(run_service(config.load()))
+    cfg = config.load()  # an invalid SMA_* value fails here, before anything starts
+    if cfg.trace is None:
+        return asyncio.run(run_service(cfg))
+    path = trace.start(cfg.trace, cfg.data_dir)
+    log.info("trace: SMA_TRACE=%s, debug trace in %s", cfg.trace, path)
+    try:
+        return asyncio.run(run_service(cfg))
+    finally:
+        trace.stop()
 
 
 def health() -> int:

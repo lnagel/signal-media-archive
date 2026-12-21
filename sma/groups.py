@@ -38,9 +38,22 @@ class Groups:
                 return
             covers = self._requested
             observed = await self._signal.groups(self._aci)
+            before = {g.id: g.state for g in self._store.groups()}
             self._store.sync_groups(observed)
             self._completed = covers
             log.info("groups: synced %d", len(observed))
+            changes = [
+                f"{g.id}: {before.get(g.id, 'new')} -> {g.state}"
+                for g in self._store.groups()
+                if before.get(g.id) is not g.state
+            ]
+            log.debug(
+                "groups: sync: %d observed (%d member), %d known before; changes: %s",
+                len(observed),
+                sum(o.member for o in observed),
+                len(before),
+                changes or "none",
+            )
 
     async def _sync_after_action(self) -> None:
         """The action itself succeeded; a failed follow-up sync is only logged."""

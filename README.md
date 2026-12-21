@@ -129,6 +129,31 @@ This is the one sanctioned write to SQLite from a second process while
   docker compose start signal-api
   ```
 
+### Debug trace
+
+To investigate a problem, set `SMA_TRACE=redacted` in `.env` and restart:
+`docker compose up -d sma`. Each start then writes one file,
+`/data/trace/sma-trace-<UTC start>.jsonl` (for example
+`sma-trace-20261221T091403Z.jsonl`), with one JSON object per line: every
+received envelope (`"type": "envelope"`) and debug lines at every decision
+point (`"type": "log"`: routing, each uploader step, receipts, group syncs).
+Debug lines also go to `docker compose logs sma`. Copy a file out with:
+
+```bash
+docker compose exec sma ls /data/trace
+docker compose cp sma:/data/trace/sma-trace-20261221T091403Z.jsonl .
+```
+
+- `redacted` replaces message texts, names, phone numbers and group names with
+  placeholders (the same person maps to the same placeholder within one file);
+  everything routing decides on stays.
+- `full` keeps everything, including private message content: treat the file
+  as private.
+- One file per start: an issue spanning restarts needs each file. There is no
+  size cap or rotation; delete old files yourself and unset `SMA_TRACE` when done.
+- Secrets (Immich key, admin password, setup token, session key) are never
+  written to the trace.
+
 ### Development sandbox
 
 `compose.sandbox.yml` (project `sma-sandbox`) builds `sma:dev`, publishes the
@@ -153,6 +178,7 @@ sma/
   signal_client.py signal-cli-rest-api REST + receive WebSocket
   immich_client.py the Immich calls SMA uses
   route.py         pure envelope -> jobs/drops decision
+  trace.py         SMA_TRACE debug trace file and its redaction
   uploader.py      job pipeline: fetch, dedupe, upload, description, album add, receipt
   groups.py        groups.sync() against GET /v1/groups; admin group actions
   orphans.py       attachments no job references: list, delete, 7-day cleanup
@@ -172,6 +198,7 @@ tests/             pytest (hermetic; Immich integration tests are opt-in:
 | `SMA_SIGNAL_API` | `http://signal-api:8080` | signal-cli-rest-api |
 | `SMA_HOST`, `SMA_PORT` | `0.0.0.0`, `8000` | web UI |
 | `SMA_FORWARDED_ALLOW_IPS` | empty | IPs/CIDRs (Traefik) whose `X-Forwarded-*` headers are trusted; empty trusts none |
+| `SMA_TRACE` | empty | debug trace: `redacted` or `full`, see "Debug trace"; any other value fails at startup |
 | `SMA_INSECURE_HTTP` | `false` | sandbox without TLS only: no `Secure` cookie flag, no HSTS, and an `http://` Immich URL is accepted (otherwise only `https://`) |
 
 Everything else (Immich URL and key, bot ACI, admin password, profile name,

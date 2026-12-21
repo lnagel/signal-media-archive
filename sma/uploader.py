@@ -53,6 +53,7 @@ from sma.immich_client import (
 )
 from sma.signal_client import SignalClient
 from sma.store import Job, Store, now_ms
+from sma.trace import Private
 
 log = logging.getLogger(__name__)
 
@@ -134,7 +135,13 @@ class Uploader:
                 self._store.mark_failed(job.id, describe_error(e))
 
     async def _steps(self, job: Job) -> None:
+        log.debug("job %d: attachment %s, attempt %d", job.id, job.attachment_id, job.attempts + 1)
         data = await self._signal.get_attachment(job.attachment_id)
+        log.debug(
+            "job %d: GET attachment: %s",
+            job.id,
+            "404 gone" if data is None else f"ok, {len(data)} bytes",
+        )
         if data is None:
             if job.album_added_at is None:  # never reached the album: not a success
                 self._store.mark_failed(job.id, ATTACHMENT_GONE)
@@ -146,6 +153,7 @@ class Uploader:
             return
 
         check = await self._immich.check(hashlib.sha1(data, usedforsecurity=False).hexdigest())
+        log.debug("job %d: bulk-upload-check: %s %s", job.id, check.action, check.asset_id or "")
         if check.action is CheckAction.TRASHED:
             self._store.mark_trashed(job.id)  # first: a crash must never turn this into done
             log.info("job %d: earlier copy is in Immich trash", job.id)
@@ -160,12 +168,16 @@ class Uploader:
         else:
             filename = upload_filename(job.attachment_id, job.content_type)
             asset_id = await self._immich.upload(data, filename, job.message_ts)
+            log.debug("job %d: upload ok: asset %s", job.id, asset_id)
             self._store.mark_uploaded(job.id, asset_id)  # first: a replay still describes it
             ours = True
         warning = await self._describe(job, asset_id) if ours else None
+        if not ours:
+            log.debug("job %d: description kept (asset not uploaded by this job)", job.id)
 
         try:
             await self._immich.add_to_album(job.album_id, asset_id)
+            log.debug("job %d: album add ok: album %s", job.id, job.album_id)
         except AlbumUnavailable as e:
             log.warning("job %d held: album %s unavailable (%s)", job.id, job.album_id, e)
             self._store.mark_held(job.id, f"album unavailable: {e}", asset_id=asset_id)
@@ -184,9 +196,11 @@ class Uploader:
         HTTP error, 401/403 included, must not stall archiving.
         """
         if not job.description:
+            log.debug("job %d: no description", job.id)
             return None
         try:
             await self._immich.set_description(asset_id, job.description)
+            log.debug("job %d: description PATCH ok: %r", job.id, Private(job.description))
         except httpx2.HTTPStatusError as e:
             code = e.response.status_code
             if code >= 500 or code in (408, 429):
@@ -202,10 +216,13 @@ class Uploader:
             log.info("job %d: attachment kept for another job", job.id)
             return
         await self._signal.delete_attachment(job.attachment_id)
+        log.debug("job %d: attachment %s deleted", job.id, job.attachment_id)
 
     async def _receipt(self, job: Job) -> None:
         if self._store.message_needs_receipt(job.sender_aci, job.message_ts):
             await self._send_receipt(job.sender_aci, job.message_ts)
+        else:
+            log.debug("job %d: no receipt yet (other jobs of the message unfinished)", job.id)
 
     async def send_owed_receipts(self) -> None:
         """Send every receipt still owed (at startup, and on wake after a failed send).
@@ -233,6 +250,7 @@ class Uploader:
         except Exception as e:  # network trouble or anything unexpected: keep it owed
             return self._owe_receipt(sender, ts, e)
         self._store.mark_receipt_sent(sender, ts)
+        log.debug("read receipt for %s/%d sent", sender, ts)
         return True
 
     def _owe_receipt(self, sender: str, ts: int, e: Exception) -> bool:
